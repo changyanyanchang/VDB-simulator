@@ -14,6 +14,7 @@ from conversion import ConversionFailure, ERROR_TYPES, VALIDATORS
 from coordinate_models import crs_code, reproject_wellheads
 from fixtures import seed_resources
 from site_fixtures import SITE_RESOURCE, site_sample, validate_producer_file
+from scene_mapping import convert_source_slice, make_source_slice
 from protocol_io import ContractError, filename, integer, require, shape, string, strings
 
 SOFTWARE = "paleo-vdb-fixture"
@@ -78,6 +79,9 @@ class Platform:
             CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY,name TEXT,size INTEGER,width INTEGER,merged INTEGER DEFAULT 0);
             CREATE TABLE IF NOT EXISTS parts(id TEXT,number INTEGER,sha TEXT,size INTEGER,PRIMARY KEY(id,number));
             CREATE TABLE IF NOT EXISTS scene(batch TEXT,resource TEXT,status TEXT,PRIMARY KEY(batch,resource));
+            CREATE TABLE IF NOT EXISTS scene_inputs(resource TEXT PRIMARY KEY,source_sha TEXT,fixture_sha TEXT);
+            CREATE TABLE IF NOT EXISTS scene_files(batch TEXT,resource TEXT,source_sha TEXT,output_sha TEXT,
+                                                   PRIMARY KEY(batch,resource));
             CREATE TABLE IF NOT EXISTS recipient_download(log_id TEXT PRIMARY KEY);
             """)
             old = db.execute("SELECT value FROM config WHERE key='version'").fetchone()
@@ -107,11 +111,18 @@ class Platform:
             require(self.failed_scene_resources <= {s["resourceId"] for s in self.seeds if s["scene"]},
                     "unknown scene-failure fixture")
             self.type_codes = {s["typeId"]: s["typeCode"] for s in self.seeds}
+            initial_push = []
             for item in self.seeds:
                 rid = item["resourceId"]
                 data = item["content"]
                 sha = hashlib.sha256(data).hexdigest()
                 require(sha == item["sha256"], "fixture digest mismatch")
+                if item["scene"]:
+                    stored_source=db.execute("SELECT fixture_sha FROM scene_inputs WHERE resource=?", (rid,)).fetchone()
+                    if not stored_source or stored_source[0]!=sha:
+                        source_bytes=make_source_slice(item)
+                        source_sha=self.store_bytes(source_bytes)
+                        db.execute("INSERT OR REPLACE INTO scene_inputs VALUES(?,?,?)",(rid,source_sha,sha))
                 old_resource = db.execute("SELECT files FROM resources WHERE id=?", (rid,)).fetchone()
                 if old_resource:
                     old_file_ids = json.loads(old_resource["files"])
@@ -131,9 +142,11 @@ class Platform:
                     continue
                 db.execute("INSERT INTO resources VALUES(?,?,?,?,?,?,?,?,?)",
                            (rid, row["typeId"], json.dumps(row), json.dumps([fid]), PACKAGE, PROJECT, now(), "sim-source",
-                            int(prepublish or not item["scene"])))
+                            int(not item["scene"])))
                 if prepublish and item["scene"]:
-                    db.execute("INSERT INTO scene(batch,resource,status) VALUES(?,?,'SUCCESS')", (self.scene_batch, rid))
+                    initial_push.append({"id":rid,"typeId":item["typeId"]})
+            if initial_push:
+                self.push(db,{"scenarioId":SCENARIO,"dataSource":"sim-source","dtoList":initial_push})
             for old_log in db.execute("SELECT l.* FROM logs l LEFT JOIN conversion_results o ON o.log_id=l.id "
                                       "WHERE l.checks>=3 AND o.log_id IS NULL"):
                 self.conversion_result(db, old_log)
@@ -150,6 +163,15 @@ class Platform:
         if not dest.exists():
             os.replace(path, dest)
         return dest
+
+    def store_bytes(self, data):
+        sha=hashlib.sha256(data).hexdigest()
+        if not (self.blobs/sha).is_file():
+            with tempfile.TemporaryDirectory(dir=self.root) as tmp:
+                path=Path(tmp)/"data"
+                path.write_bytes(data)
+                self.save_blob(path,sha)
+        return sha
 
     def models(self, direction="download"):
         models = {}
@@ -442,7 +464,7 @@ class Platform:
     def push(self,db,body,software=SOFTWARE):
         # Isolated fixture explicitly selects the request-image variant of §4.23.
         shape(body,("dataSource","dtoList","scenarioId"),("projectId","receivers","software","localMapping"))
-        string(body["dataSource"])
+        require(string(body["dataSource"])=="sim-source","unknown synthetic scene data source")
         require(body["scenarioId"]==SCENARIO and body.get("projectId",PROJECT)==PROJECT and
                 body.get("software",software)==software,"unknown synthetic scenario")
         if "receivers" in body:
@@ -464,10 +486,38 @@ class Platform:
                         "input format differs from registered scene format")
             r=db.execute("SELECT * FROM resources WHERE id=? AND type=?",(rid,item["typeId"])).fetchone()
             require(r,"unknown synthetic source slice")
-            failed = rid in self.failed_scene_resources
-            if not failed:
+            detail = ""
+            try:
+                if rid in self.failed_scene_resources:
+                    raise ConversionFailure("TransRecordsError","Synthetic source transformation failed")
+                source_sha=db.execute("SELECT source_sha FROM scene_inputs WHERE resource=?",(rid,)).fetchone()[0]
+                raw=(self.blobs/source_sha).read_bytes()
+                if hashlib.sha256(raw).hexdigest()!=source_sha:
+                    raise ConversionFailure("DataFileDownloadError","Synthetic source slice digest changed")
+                output=convert_source_slice(seed,raw)
+                output_sha=self.store_bytes(output)
+                validator=VALIDATORS[seed["typeCode"]]
+                validator(self.blobs/output_sha)
+                if item.get("crs"):
+                    source_crs,target_crs=crs_code(item["crs"]),crs_code(seed["crs"] or "EPSG:4326")
+                    if source_crs!=target_crs:
+                        if seed["typeCode"]!="VDB_1":
+                            raise ConversionFailure("DataModelMappingMissError","Scene coordinate conversion not registered")
+                        output=reproject_wellheads(self.blobs/output_sha,source_crs,target_crs)
+                        output_sha=self.store_bytes(output)
+                        validator(self.blobs/output_sha)
+                current_id=json.loads(r["files"])[0]
+                current_file=db.execute("SELECT sha FROM files WHERE id=?",(current_id,)).fetchone()
+                if current_file["sha"]!=output_sha:
+                    fid=uid("scene-file")
+                    db.execute("INSERT INTO files VALUES(?,?,?,?)",(fid,seed["fileName"],output_sha,len(output)))
+                    db.execute("UPDATE resources SET files=? WHERE id=?",(json.dumps([fid]),rid))
                 db.execute("UPDATE resources SET visible=1,created=? WHERE id=? AND visible=0",(now(),rid))
+                db.execute("INSERT OR REPLACE INTO scene_files VALUES(?,?,?,?)",(self.scene_batch,rid,source_sha,output_sha))
+            except ConversionFailure as exc:
+                detail=exc.code+": "+str(exc)
+            except OSError:
+                detail="DataFileDownloadError: synthetic source slice unavailable"
             db.execute("INSERT OR REPLACE INTO scene(batch,resource,status,detail) VALUES(?,?,?,?)",
-                       (self.scene_batch,rid,"FAIL" if failed else "SUCCESS",
-                        "Synthetic source transformation failed" if failed else ""))
+                       (self.scene_batch,rid,"FAIL" if detail else "SUCCESS",detail))
         return True

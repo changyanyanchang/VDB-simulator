@@ -15,7 +15,6 @@ def lookup_page(rows, query):
             value = int(value)
         return integer(value)
     size, current = number("size", 2000), number("current", 1)
-    require(size <= 2000, "lookup page exceeds 2000")
     start = (current - 1) * size
     return {"records": rows[start:start + size], "total": len(rows), "current": current,
             "size": size, "pages": (len(rows) + size - 1) // size}

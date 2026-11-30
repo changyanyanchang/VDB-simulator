@@ -80,6 +80,9 @@ class ExtendedProtocol(unittest.TestCase):
             self.assertEqual((area["total"],area["records"][0]["id"]),(1,"sim-area"))
             projects=sender.call("GET","/projectBoRelInfo/getProjectList?projectName=Synthetic&userName=sim-user")
             self.assertEqual(projects["records"][0]["projectId"],PROJECT)
+            projects=sender.call("GET","/projectBoRelInfo/getProjectList?"+urlencode({"size":3001,"userName":shape["loginName"]}))
+            self.assertEqual([p["projectId"] for p in projects["records"]],[PROJECT])
+            self.assertEqual(sender.call("GET","/projectBoRelInfo/getProjectList?userName=unassigned")["total"],0)
             owners="/resource/pageBosByBot?"+urlencode({"bot":"wellbore","projectId":PROJECT,"bo":"SIDE"})
             self.assertTrue(all("SIDE" in row["name"] for row in sender.call("GET",owners)["records"]))
             self.assertGreater(sender.call("GET",owners)["total"],0)
@@ -91,6 +94,8 @@ class ExtendedProtocol(unittest.TestCase):
                 mapping=next(m for m in models if m["vdbDatasetId"]==s["typeId"])
                 fields=peer.call("POST","/softScenarioMapping/queryDataItems",[mapping["id"]])
                 self.assertTrue({"MD","Bottom_MD","Strata_Name"} <= {f["vdbDataitemCode"] for f in fields})
+                self.assertIn(("dev_com_formation_div_strata_top_md","MD"),
+                              [(f["platformDataitemCode"],f["vdbDataitemCode"]) for f in fields])
                 self.assertTrue(all(f["datasetMappingId"]==mapping["id"] for f in fields))
                 peer.call("POST","/softScenarioMapping/queryDataItems",{"mappingIds":[mapping["id"]]},expect_rejection=True)
             crs=sender.call("POST","/crs/getCrsListByPage?isCodeSearch=true&keyword=4326")
@@ -265,7 +270,7 @@ class ExtendedProtocol(unittest.TestCase):
     def test_fixture_upgrade_preserves_issued_files_and_log(self):
         with tempfile.TemporaryDirectory() as folder:
             seed=next(s for s in seed_resources() if s["typeCode"]=="VDB_3")
-            old={**seed,"content":seed["content"]+b"\n"}
+            old={**seed,"content":seed["content"].replace(b"SYN-A",b"SYN-OLD")}
             old["sha256"]=hashlib.sha256(old["content"]).hexdigest()
             with patch("store.seed_resources",return_value=[old]):
                 previous=Platform(folder,True)
@@ -280,6 +285,24 @@ class ExtendedProtocol(unittest.TestCase):
                 for fid,expected in ((old_id,old),(new_id,seed)):
                     sha=db.execute("SELECT sha FROM files WHERE id=?",(fid,)).fetchone()[0]
                     self.assertEqual((current.blobs/sha).read_bytes(),expected["content"])
+
+    def test_source_slice_mapping_is_executed_before_scene_publication(self):
+        with tempfile.TemporaryDirectory() as folder:
+            platform=Platform(folder,False)
+            seed=next(s for s in platform.seeds if s["typeCode"]=="VDB_3")
+            with platform.session() as db:
+                sha=db.execute("SELECT source_sha FROM scene_inputs WHERE resource=?",(seed["resourceId"],)).fetchone()[0]
+                warehouse=json.loads((platform.blobs/sha).read_bytes())
+                self.assertIn("dev_com_formation_div_strata_top_md",warehouse[0])
+                self.assertNotIn("MD",warehouse[0])
+                self.assertIn("sim_src_Well_Name",warehouse[0])
+                body={"scenarioId":SCENARIO,"dataSource":"sim-source",
+                      "dtoList":[{"id":seed["resourceId"],"typeId":seed["typeId"]}]}
+                self.assertTrue(platform.push(db,body))
+                result=db.execute("SELECT source_sha,output_sha FROM scene_files WHERE resource=?",(seed["resourceId"],)).fetchone()
+                self.assertEqual(result["source_sha"],sha)
+                self.assertEqual(result["output_sha"],seed["sha256"])
+                self.assertEqual((platform.blobs/result["output_sha"]).read_bytes(),seed["content"])
 
 
 if __name__ == "__main__":
