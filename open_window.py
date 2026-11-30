@@ -71,7 +71,7 @@ def match_existing(ready, helper_port, api_port, full=True):
         return False
 
 
-def start_session(root, helper_port, api_port, full):
+def start_session(root, helper_port, api_port, full, wait_for_scene=False):
     ready=root/"server.json"
     helper_port,api_port=persistent_ports(ready,helper_port,api_port)
     background={"creationflags":subprocess.CREATE_NO_WINDOW} if os.name=="nt" else {"start_new_session":True}
@@ -93,6 +93,7 @@ def start_session(root, helper_port, api_port, full):
             proc=subprocess.Popen([sys.executable,"-B",str(Path(__file__).with_name("server.py")),
                                   "--state",str(root/"platform"),"--ready-file",str(ready),"--desktop-session",
                                   "--port",str(api_port),"--helper-port",str(helper_port),
+                                  *(["--wait-for-scene"] if wait_for_scene else []),
                                   *(["--simulate-cec","--tls-cert",str(certs/"server.pem"),
                                      "--tls-key",str(certs/"server.key")] if full else [])],
                                   env=env,stdin=subprocess.DEVNULL,stdout=log,stderr=log,**background)
@@ -149,14 +150,28 @@ def main():
     p.add_argument("--build",type=Path,help="native build directory for the standalone demonstration window")
     p.add_argument("--directory",required=True,type=Path,help="writable local simulator state directory")
     p.add_argument("--project",type=Path,help="open an existing data-service project without adding sample data")
-    p.add_argument("--helper-port",type=int,default=19876,help="local helper port, or 0 to allocate")
-    p.add_argument("--port",type=int,default=19877,help="local VDB port, or 0 to allocate")
+    p.add_argument("--helper-port",type=int,help="local helper port, or 0 to allocate")
+    p.add_argument("--port",type=int,help="local VDB port, or 0 to allocate")
+    p.add_argument("--web-admin",action="store_true",help="open a loopback web manager for the full local VDB session")
+    p.add_argument("--admin-port",type=int,default=0,help="local web manager port, or 0 to allocate")
+    p.add_argument("--open-browser",action="store_true",help="display the web manager in the default browser")
     p.add_argument("--quick-demo", action="store_true",
                    help="use the earlier preauthorized HTTP demo in a separate directory")
     args=p.parse_args()
+    if args.web_admin and (args.session_only or args.quick_demo or args.project or args.build):
+        p.error("--web-admin manages the local HTTPS simulator in its own state directory")
+    if (args.open_browser or args.admin_port) and not args.web_admin:
+        p.error("--open-browser and --admin-port require --web-admin")
+    if args.helper_port is None:
+        args.helper_port = 0 if args.web_admin else 19876
+    if args.port is None:
+        args.port = 0 if args.web_admin else 19877
+    if args.admin_port and (not 1024 <= args.admin_port <= 65535 or
+                            args.admin_port in (9876,args.helper_port,args.port)):
+        p.error("choose a distinct unprivileged simulator admin port or 0")
     if args.session_only and (args.project or args.build or args.quick_demo):
         p.error("--session-only operates in its own state directory and requires the full HTTPS session")
-    if not args.session_only and not args.build:
+    if not (args.web_admin or args.session_only or args.build):
         p.error("--build is required to open the standalone window")
     if not all(0 <= value <= 65535 for value in (args.port,args.helper_port)) or (args.port and args.port==args.helper_port):
         p.error("choose distinct local ports between 1 and 65535, or 0")
@@ -166,14 +181,22 @@ def main():
         p.error("--project must point to an existing data-service workspace")
     if any((folder/"data.sqlite").is_file() for folder in (root,*root.parents)):
         p.error("choose a dedicated simulator state directory outside of your project")
-    if not args.session_only:
+    if not (args.web_admin or args.session_only):
         ui=executable(args.build,"paleo_vdb_local_window")
     root.mkdir(parents=True, mode=0o700, exist_ok=True)
     with desktop_lock(root/"startup.lock",timeout=60):
-        endpoints,env=start_session(root,args.helper_port,args.port,not args.quick_demo)
-    if args.session_only:
+        endpoints,env=start_session(root,args.helper_port,args.port,not args.quick_demo,wait_for_scene=args.web_admin)
+        if args.web_admin:
+            from web_manager import ensure_manager
+            manager=ensure_manager(root,endpoints,args.admin_port)
+    if args.web_admin or args.session_only:
         reply = {key:endpoints[key] for key in ("helperPort","apiPort","base","instanceId")}
         reply.update(protocolVersion=1,trustAnchor=env["PALEO_VDB_SIM_CA"])
+        if args.web_admin:
+            reply["adminUrl"]=manager["adminUrl"]
+            if args.open_browser:
+                import webbrowser
+                webbrowser.open(manager["adminUrl"])
         print(json.dumps(reply,ensure_ascii=True))
         return
     if not args.project:

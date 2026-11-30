@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>数据组目录 · VDB 本地管理台</title>
+  <link rel="stylesheet" href="/admin.css">
+  <script defer src="/admin.js"></script>
+</head>
+<body>
+<a class="skip" href="#main">跳至主要内容</a>
+<aside class="rail" aria-label="服务导航">
+  <div class="brand"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span><div><strong>VDB</strong><span>本地交换管理台</span></div></div>
+  <nav aria-label="管理视图">
+    <a href="#catalog" id="nav-catalog" aria-current="page"><span class="ico grid" aria-hidden="true"></span>数据组目录</a>
+    <a href="#batches" id="nav-batches"><span class="ico send" aria-hidden="true"></span>推送记录</a>
+    <a href="#results" id="nav-results"><span class="ico receive" aria-hidden="true"></span>回传成果</a>
+  </nav>
+  <div class="rail-foot"><span class="port-icon" aria-hidden="true">⇄</span><span>文件交换协议 <strong>V2.7</strong></span></div>
+</aside>
+<main id="main" tabindex="-1">
+  <header class="topbar"><div><span>工作台</span><span class="slash" aria-hidden="true">/</span><b id="crumb">数据组目录</b></div><span class="connection" id="connection" role="status"><i></i><span>正在连接</span></span></header>
+  <div class="content">
+    <div class="page-heading"><div><h1 id="page-title">数据组目录</h1><p id="page-desc">查看各数据组的交换权限，选择样本推送至数据底座。</p></div><button id="refresh" type="button" class="btn secondary"><span class="ico refresh" aria-hidden="true"></span>刷新</button></div>
+    <div id="global-error" class="notice error" role="alert" hidden></div>
+    <section id="catalog-view" aria-labelledby="page-title">
+      <div class="metrics" aria-label="数据组及权限统计" id="metrics">
+        <div class="metric"><span class="metric-label">数据组总数</span><strong id="total-count">—</strong><small id="field-count">正在读取项目表</small></div>
+        <div class="metric"><span class="metric-label">允许场景推送</span><strong id="push-count">—</strong><small>场景 → 数据底座</small></div>
+        <div class="metric"><span class="metric-label">允许底座下载</span><strong id="download-count">—</strong><small>VDB → 数据底座</small></div>
+        <div class="metric"><span class="metric-label">允许成果回传</span><strong id="upload-count">—</strong><small>数据底座 → VDB</small></div>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><h2>数据组与权限</h2><span id="catalog-context" class="context mono"></span></div>
+        <div class="filters">
+          <label class="search"><span class="ico search-icon" aria-hidden="true"></span><input id="search" type="search" autocomplete="off" placeholder="搜索数据组名称或编码" aria-label="搜索数据组名称或编码"></label>
+          <label class="select-wrap"><span class="sr-only">筛选权限</span><select id="permission-filter"><option value="all">全部权限</option><option value="push">允许场景推送</option><option value="download">允许底座下载</option><option value="upload">允许成果回传</option><option value="limited">含受限方向</option></select></label>
+        </div>
+        <div class="scroll-table" tabindex="0" aria-label="可横向滚动的数据组权限表"><table class="catalog-table"><thead><tr><th scope="col">数据组</th><th scope="col">场景推送</th><th scope="col">底座下载</th><th scope="col">成果回传</th><th scope="col" class="align-right">样本</th></tr></thead><tbody id="group-rows"></tbody></table></div>
+        <div id="catalog-empty" class="empty">正在读取数据组…</div>
+        <div class="panel-foot"><span id="row-count" aria-live="polite"></span><span>方向以当前会话登记为准</span></div>
+      </div>
+    </section>
+    <section id="batches-view" aria-labelledby="page-title" hidden>
+      <div class="panel"><div class="panel-head"><h2>场景推送批次</h2><span class="context" id="batch-count"></span></div><div id="batch-list"></div></div>
+    </section>
+    <section id="results-view" aria-labelledby="page-title" hidden>
+      <div class="panel"><div class="panel-head"><h2>接收方可见成果</h2><span class="context" id="result-count"></span></div><div id="result-list"></div></div>
+    </section>
+  </div>
+</main>
+<dialog id="detail" aria-labelledby="detail-title">
+  <div class="detail-head"><div><div class="kicker" id="detail-kind"></div><h2 id="detail-title"></h2></div><button class="icon-btn" id="detail-close" type="button" aria-label="关闭详情">×</button></div>
+  <div id="detail-body"></div>
+</dialog>
+<div id="announcement" class="sr-only" role="status" aria-live="polite"></div>
+<noscript>请启用浏览器 JavaScript 以读取本机 VDB 的实时权限和交换记录。</noscript>
+</body>
+</html>

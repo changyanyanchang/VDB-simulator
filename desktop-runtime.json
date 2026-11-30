@@ -1,15 +1,21 @@
 {
   "formatVersion": 1,
-  "simulatorVersion": "1.2.1",
+  "simulatorVersion": "1.3.0",
   "files": [
     "a02_samples.py",
     "acceptance.py",
+    "admin.css",
+    "admin.html",
+    "admin.js",
+    "admin_protocol.py",
+    "admin_server.py",
     "conversion.py",
     "coordinate_models.py",
     "desktop_lock.py",
     "direct_delivery.py",
     "fixtures.py",
     "geology_fixtures.py",
+    "group_expectations.py",
     "handshake_flow.py",
     "local_access.py",
     "local_field_samples.py",
@@ -22,6 +28,7 @@
     "server.py",
     "site_fixtures.py",
     "standard_json_fields.json",
-    "store.py"
+    "store.py",
+    "web_manager.py"
   ]
 }

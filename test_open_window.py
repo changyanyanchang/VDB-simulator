@@ -9,6 +9,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from urllib.request import urlopen
 
 from acceptance import start_server
 from local_tls import generate
@@ -77,6 +78,28 @@ class DesktopRestartTest(unittest.TestCase):
                 self.assertNotEqual(current["instanceId"],first["instanceId"])
                 self.assertEqual({k:v for k,v in current.items() if k!="instanceId"},
                                  {k:v for k,v in first.items() if k!="instanceId"})
+                web_command = ["--web-admin" if s == "--session-only" else s for s in command]
+                def launch_manager():
+                    host = subprocess.run(web_command, env=env, cwd=root, capture_output=True, timeout=40)
+                    self.assertEqual(host.returncode, 0, host.stderr.decode("utf-8", "replace"))
+                    return json.loads(host.stdout)
+                web = launch_manager()
+                self.assertEqual(web["instanceId"], current["instanceId"])
+                self.assertEqual(web, launch_manager())
+                try:
+                    for asset in ("", "admin.css", "admin.js", "api/catalog"):
+                        with urlopen(web["adminUrl"] + asset, timeout=10) as response:
+                            content = response.read()
+                            self.assertTrue(content)
+                            if asset == "api/catalog":
+                                self.assertEqual(len(json.loads(content)["groups"]), 25)
+                finally:
+                    stop_owned_server()
+                    for _ in range(200):
+                        if not (state/"web-manager.json").exists():
+                            break
+                        time.sleep(.1)
+                    self.assertFalse((state/"web-manager.json").exists())
             finally:
                 for host in hosts:
                     if host.poll() is None:
