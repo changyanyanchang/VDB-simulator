@@ -3,7 +3,7 @@ import json
 import math
 import re
 import struct
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, localcontext
 from datetime import date
 from functools import partial
 from io import StringIO
@@ -95,18 +95,142 @@ def _json_records(stream):
     wrong_format("Expected a nonempty array of exchange records")
 
 
-def validate_json_file(path, *, code):
+def json_value(value):
+    """Write Decimal as a JSON number without a binary floating-point round trip."""
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, dict):
+        return "{" + ",".join(json_value(k) + ":" + json_value(v) for k, v in value.items()) + "}"
+    if isinstance(value, list):
+        return "[" + ",".join(json_value(v) for v in value) + "]"
+    return json.dumps(value, ensure_ascii=False, allow_nan=False)
+
+
+def fill_wellhead_names(record):
+    """A02 井头信息 L3. Copy within the row, preserving distinct valid identifiers."""
+    missing = []
+    for key in ("Well_Name", "Wellbore_Name"):
+        value = record.get(key)
+        if value is None or (isinstance(value, str) and not value.strip()):
+            missing.append(key)
+        elif not isinstance(value, str):
+            wrong_format("Invalid VDB_1 field " + key)
+    if len(missing) == 2:
+        raise ConversionFailure("ItemValueNUllError", "Missing both VDB_1 well and wellbore names")
+    if not missing:
+        return False
+    key = missing[0]
+    record[key] = record["Wellbore_Name" if key == "Well_Name" else "Well_Name"]
+    return True
+
+
+def normalize_keys(record, code):
+    if code == "VDB_1":
+        return fill_wellhead_names(record)
+    if code == "VDB_3" and "Top_MD" in record:
+        top = record.pop("Top_MD")
+        if "MD" in record and (type(top) not in (int, Decimal) or
+                               type(record["MD"]) not in (int, Decimal) or record["MD"] != top):
+            wrong_format("Conflicting strata top-depth aliases")
+        record["MD"] = top
+        return True
+    return False
+
+
+def valid_number(value, kind, places):
+    if type(value) not in (int, Decimal):
+        return False
+    if kind == "double":
+        try:
+            binary_value = float(value)
+            if not math.isfinite(binary_value) or (value != 0 and binary_value == 0):
+                return False
+        except OverflowError:
+            return False
+    if places is None or type(value) is int or value.is_zero():
+        return True
+    digits = value.as_tuple()
+    trailing = len(digits.digits) - len("".join(map(str, digits.digits)).rstrip("0"))
+    return digits.exponent + trailing >= -places
+
+
+def check_field(code, name, value, declaration):
+    if value is None:
+        return
+    kind, places, _ = declaration
+    if not kind and code == "VDB_17" and name in ("Facies_Code", "Description"):
+        kind = "string"  # A01 project rows 159 and 160.
+    if not kind:
+        raise ConversionFailure("DataModelMappingMissError", "Unconfirmed wire type for " + code + "." + name)
+    if kind.lower() == "string":
+        valid = isinstance(value, str)
+    elif kind == "date":
+        valid = isinstance(value, str) and bool(re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value))
+        if valid:
+            try:
+                date.fromisoformat(value)
+            except ValueError:
+                valid = False
+    elif kind == "int":
+        valid = type(value) is int
+    elif kind in ("double", "decimal"):
+        valid = valid_number(value, kind, places)
+    else:
+        raise ConversionFailure("DataModelMappingMissError", "Unsupported wire type for " + code + "." + name)
+    if not valid:
+        wrong_format("Invalid " + code + " field " + name)
+
+
+def derive_strata_thickness(record):
+    changed = False
+    for start, end, thickness in (("MD", "Bottom_MD", "Measure_Thickness"),
+                                  ("TOP_TVD", "Bottom_TVD", "Vertical_Thickness")):
+        if record.get(start) is None or record.get(end) is None:
+            continue
+        # A01 K33/K34: these are like-for-like metre values in the A02 file.
+        with localcontext() as ctx:
+            ctx.prec = 316  # exact binary64-range magnitudes at A02 depth precision
+            difference = Decimal(record[end]) - Decimal(record[start])
+        if record.get(thickness) is not None:
+            if record[thickness] != difference:
+                raise ConversionFailure("TransRecordsError", "Supplied " + thickness + " conflicts with its depth endpoints")
+        else:
+            check_field("VDB_3", thickness, difference, STANDARD["VDB_3"][thickness])
+            record[thickness] = difference
+            changed = True
+    return changed
+
+
+def derive_survey_coordinates(record, origins):
+    origin = origins.get((record["Well_Name"], record.get("Wellbore_Name")))
+    if origin is None:
+        return False
+    changed = False
+    for key, offset, base in (("Coord_X", "DX", origin[0]), ("Coord_Y", "DY", origin[1])):
+        if record.get(offset) is None:
+            continue
+        with localcontext() as ctx:
+            ctx.prec = 316
+            expected = base + Decimal(record[offset])
+        check_field("VDB_4", key, expected, STANDARD["VDB_4"][key])
+        if record.get(key) is None:
+            record[key] = expected
+            changed = True
+        elif record[key] != expected:
+            raise ConversionFailure("TransRecordsError", key + " conflicts with the registered wellhead and displacement")
+    return changed
+
+
+def validate_json_file(path, *, code, output=None, survey_origins=None):
+    """Validate the entire input and optionally stream its documented wire conversion."""
     schema = STANDARD[code]
     required = {name for name, (_, _, needed) in schema.items() if needed}
+    changed = False
+    if output is not None:
+        output.write("[")
     with path.open(encoding="utf-8-sig") as stream:
-        for item in _json_records(stream):
-            # A01 井分层!L27 and A02 井分层!C8 describe the same top measured depth.
-            if code == "VDB_3" and "Top_MD" in item:
-                top = item.pop("Top_MD")
-                if "MD" in item and (type(top) not in (int, Decimal) or
-                                     type(item["MD"]) not in (int, Decimal) or item["MD"] != top):
-                    wrong_format("Conflicting strata top-depth aliases")
-                item["MD"] = top
+        for index, item in enumerate(_json_records(stream)):
+            changed = normalize_keys(item, code) or changed
             for name in required:
                 value = item.get(name)
                 if value is None or (isinstance(value, str) and not value.strip()):
@@ -114,66 +238,90 @@ def validate_json_file(path, *, code):
             for name, value in item.items():
                 if name not in schema:
                     wrong_format("Unregistered field for " + code)
-                if value is None:
-                    continue
-                kind, places, _ = schema[name]
-                if code == "VDB_17" and name in ("Facies_Code", "Description"):
-                    kind = "string"  # A01 rows 159–160 fill these untyped A02 cells.
-                if kind.lower() == "string":
-                    valid = isinstance(value, str)
-                elif kind == "date":
-                    valid = isinstance(value, str) and bool(re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value))
-                    if valid:
-                        try:
-                            date.fromisoformat(value)
-                        except ValueError:
-                            valid = False
-                elif kind == "int":
-                    valid = type(value) is int
-                elif kind in ("double", "decimal"):
-                    valid = type(value) in (int, Decimal)
-                    if valid and places is not None and isinstance(value, Decimal):
-                        digits = value.as_tuple()
-                        trailing = len(digits.digits) - len("".join(map(str,digits.digits)).rstrip("0"))
-                        valid = value.is_zero() or digits.exponent + trailing >= -places
-                else:
-                    # A02 leaves the wire type undefined for certain optional
-                    # cells (e.g. depth horizon Inline). Preserve scalar semantics.
-                    valid = type(value) in (str, int, Decimal, bool)
-                if not valid:
-                    wrong_format("Invalid " + code + " field " + name)
+                check_field(code, name, value, schema[name])
+            if code == "VDB_3":
+                if item["STRATA_LEVEL"] not in {"界", "系", "统", "组", "段", "亚段"}:
+                    wrong_format("Invalid strata level")
+                if item.get("MD") is None and item.get("TVDSS") is None:
+                    raise ConversionFailure("ItemValueNUllError", "Missing both MD and TVDSS")
+                changed = derive_strata_thickness(item) or changed
+            if code == "VDB_4" and survey_origins:
+                changed = derive_survey_coordinates(item, survey_origins) or changed
+            if code in ("VDB_301", "VDB_303", "VDB_308") and item.get("Index") is not None:
+                value = item["Index"]
+                if value < 1 or value != Decimal(value).to_integral_value():
+                    wrong_format("Fault group Index must be a positive integer")
+            if output is not None:
+                if index:
+                    output.write(",")
+                output.write(json_value(item))
+    if output is not None:
+        output.write("]\n")
+    return changed
 
 
 def validate_las(path):
-    version = False
-    unwrapped = False
-    section = ""
-    curves = samples = 0
+    header_item = re.compile(rb"^([^\s.]+)\s*\.([^\s:]*)\s*([^:]*)(?::.*)?$")
+    numeric = re.compile(rb"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
+
+    def finite_value(raw):
+        if not numeric.fullmatch(raw):
+            malformed("Malformed LAS number")
+        value = float(raw)
+        if not math.isfinite(value):
+            malformed("Nonfinite LAS number")
+        return value
+
+    version_seen = False
+    wrap = null_marker = well_name = None
+    section = b""
+    curves = []
+    samples = 0
     with path.open("rb") as stream:
         for line in stream:
             text = line.removeprefix(b"\xef\xbb\xbf").strip()
             if not text or text.startswith(b"#"):
                 continue
             if text.startswith(b"~"):
-                section = text[1:2].decode("latin-1").upper()
-            elif section == "V" and re.match(rb"^VERS\s*\.", text, re.I):
-                version = bool(re.match(rb"^VERS\s*\.\s*2(?:\.0+)?(?:\s|:|$)", text, re.I))
-            elif section == "V" and re.match(rb"^WRAP\s*\.", text, re.I):
-                unwrapped = bool(re.match(rb"^WRAP\s*\.\s*NO(?:\s|:|$)", text, re.I))
-            elif section == "C" and b"." in text:
-                curves += 1
-            elif section == "A":
-                try:
-                    values = text.split()
-                    if unwrapped and len(values) != curves:
-                        malformed("Incomplete LAS sample row")
-                    if not all(math.isfinite(float(v)) for v in values):
-                        malformed("Nonfinite LAS sample")
-                except (ValueError, OverflowError):
-                    malformed("Malformed LAS sample")
+                section = text[1:2].upper()
+                continue
+            if section == b"A":
+                values = text.split()
+                if len(curves) < 2 or (wrap != b"YES" and len(values) != len(curves)):
+                    malformed("Incomplete LAS sample row or missing curves")
+                for token in values:
+                    finite_value(token)
                 samples += len(values)
-    if not version or not curves or not samples or samples % curves:
+                continue
+            match = header_item.fullmatch(text)
+            if not match:
+                continue
+            name = match[1].upper()
+            value = match[3].strip()
+            if section == b"V" and name == b"VERS":
+                if finite_value(value) != 2.0:
+                    wrong_format("VDB log exchange requires LAS 2.0")
+                version_seen = True
+            elif section == b"V" and name == b"WRAP":
+                mode = value.upper()
+                if mode not in (b"YES", b"NO") or (wrap is not None and wrap != mode):
+                    wrong_format("Invalid or conflicting LAS WRAP declaration")
+                wrap = mode
+            elif section == b"W" and name == b"NULL":
+                number = finite_value(value)
+                if null_marker is not None and null_marker != number:
+                    wrong_format("Conflicting LAS NULL declaration")
+                null_marker = number
+            elif section == b"W" and name == b"WELL":
+                if well_name and well_name != value:
+                    wrong_format("Conflicting LAS WELL declaration")
+                well_name = value
+            elif section == b"C":
+                curves.append(name)
+    if not version_seen or len(curves) < 2 or not samples or samples % len(curves):
         wrong_format("Expected a LAS 2.0 header, curve definitions and complete sample records")
+    if not any(c in (b"MD", b"DEPT", b"DEPTH") for c in curves):
+        wrong_format("No registered measured depth axis in the LAS file")
 
 
 def validate_segy(path):

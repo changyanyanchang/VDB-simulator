@@ -15,6 +15,8 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: Exercise loopback protocol, certificates and synthetic data
         run: python -B protocol_evidence.py --output evidence
+      - name: Verify required fields, missing values, wire types and field boundaries
+        run: python -B field_rule_matrix.py --output field-evidence
       - name: Retain protocol counts and test diagnostics
         if: always()
         uses: actions/upload-artifact@v4
@@ -24,3 +26,5 @@ jobs:
             evidence/tests.log
             evidence/summary.json
             evidence/protocol.csv
+            field-evidence/summary.json
+            field-evidence/field-rule-cases.csv

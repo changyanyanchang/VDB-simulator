@@ -7,11 +7,13 @@ import sqlite3
 import tempfile
 from contextlib import closing, contextmanager
 from datetime import datetime
+from decimal import Decimal
+from functools import partial
 from pathlib import Path
 from uuid import uuid4
 
-from conversion import ConversionFailure, ERROR_TYPES, VALIDATORS
-from coordinate_models import crs_code, reproject_wellheads
+from conversion import ConversionFailure, ERROR_TYPES, VALIDATORS, json_value
+from coordinate_models import SYNTHETIC_SURVEY_ORIGINS, crs_code, index_survey_origins, reproject_wellheads
 from fixtures import seed_resources
 from site_fixtures import SITE_RESOURCE, geoscope_catalog, site_sample, validate_producer_file
 from scene_mapping import convert_source_slice, make_source_slice
@@ -43,7 +45,8 @@ def page(rows, current, size):
 
 class Platform:
     def __init__(self, root, prepublish, profile="standard", scene_batch=SCENE_BATCH, failed_scene_resources=(),
-                 required_metadata=False,conversion_fault=None,multipart_numbers="integer",strata_members=()):
+                 required_metadata=False,conversion_fault=None,multipart_numbers="integer",strata_members=(),
+                 survey_origins=None):
         require(profile in ("standard", "site-sample", "geoscope-catalog"), "unknown registration profile")
         self.profile = profile
         self.site_producer = profile in ("site-sample", "geoscope-catalog")
@@ -74,6 +77,8 @@ class Platform:
                         direction TEXT,checks INTEGER DEFAULT 0,submission TEXT,body TEXT,receivers TEXT);
             CREATE TABLE IF NOT EXISTS conversion_results(
                 log_id TEXT PRIMARY KEY REFERENCES logs(id),state TEXT NOT NULL,error_type TEXT NOT NULL,message TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS conversion_inputs(log_id TEXT NOT NULL,ordinal INTEGER NOT NULL,
+                         file_id TEXT NOT NULL,PRIMARY KEY(log_id,ordinal));
             CREATE VIEW IF NOT EXISTS converted_uploads AS
                 SELECT l.* FROM logs l JOIN conversion_results o ON o.log_id=l.id
                 WHERE l.direction='up' AND o.state='SUCCESS';
@@ -99,6 +104,15 @@ class Platform:
             previous_profile = existing_profile[0] if existing_profile else ("standard" if old else profile)
             require(previous_profile == profile, "state was created with a different registration profile")
             db.execute("INSERT OR IGNORE INTO config VALUES('profile',?)", (profile,))
+            saved_origins = db.execute("SELECT value FROM config WHERE key='survey_origins'").fetchone()
+            if survey_origins is None:
+                survey_origins = (json.loads(saved_origins[0], parse_float=Decimal) if saved_origins else
+                                  SYNTHETIC_SURVEY_ORIGINS if profile=="standard" else [])
+            self.survey_origins = index_survey_origins(survey_origins)
+            if saved_origins:
+                require(index_survey_origins(json.loads(saved_origins[0], parse_float=Decimal)) == self.survey_origins,
+                        "state was created with different survey origins")
+            db.execute("INSERT OR IGNORE INTO config VALUES('survey_origins',?)", (json_value(survey_origins),))
             if not db.execute("SELECT 1 FROM config WHERE key='tracked_uploads'").fetchone():
                 # Existing v1 states contain seeds, previously converted source files,
                 # and ordinary/multipart uploads. Recover outstanding sender file IDs.
@@ -129,6 +143,11 @@ class Platform:
                     old_file_ids = json.loads(old_resource["files"])
                     old_file = db.execute("SELECT sha FROM files WHERE id=?", (old_file_ids[0],)).fetchone()
                     if old_file and old_file["sha"] == sha:
+                        continue
+                    if (old_file and item["scene"] and stored_source and stored_source[0] == sha and
+                        db.execute("SELECT 1 FROM scene_files WHERE resource=? AND output_sha=?",
+                                   (rid, old_file["sha"])).fetchone()):
+                        # A published scene may have added documented fields to the original slice.
                         continue
                 with tempfile.TemporaryDirectory(dir=self.root) as tmp:
                     path = Path(tmp) / "seed"
@@ -173,6 +192,34 @@ class Platform:
                 path.write_bytes(data)
                 self.save_blob(path,sha)
         return sha
+
+    def validator_for(self, code, source_crs):
+        validator = VALIDATORS.get(code)
+        if code == "VDB_4" and source_crs:
+            try:
+                crs = crs_code(source_crs)
+            except ConversionFailure:
+                return validator  # no confirmed origin in this CRS
+            return partial(validator, survey_origins=self.survey_origins.get(crs))
+        return validator
+
+    def validated_blob(self, path, validator):
+        if not validator(path):
+            return path
+        # Keep the received file immutable. Stream the corrected array to a
+        # new content-addressed blob only when a registered conversion applies.
+        return self.write_converted_blob(lambda output: validator(path, output=output))
+
+    def write_converted_blob(self, write):
+        with tempfile.TemporaryDirectory(dir=self.root) as folder:
+            converted = Path(folder) / "normalized.json"
+            with converted.open("w", encoding="utf-8", newline="\n") as output:
+                write(output)
+            digest = hashlib.sha256()
+            with converted.open("rb") as content:
+                while block := content.read(1024 * 1024):
+                    digest.update(block)
+            return self.save_blob(converted, digest.hexdigest())
 
     def models(self, direction="download"):
         if self.profile == "geoscope-catalog":
@@ -247,18 +294,24 @@ class Platform:
         previous = db.execute("SELECT * FROM conversion_results WHERE log_id=?", (log["id"],)).fetchone()
         if previous:
             return previous
+        inputs = json.loads(log["files"])
+        db.executemany("INSERT OR IGNORE INTO conversion_inputs(log_id,ordinal,file_id) VALUES(?,?,?)",
+                       ((log["id"], n, fid) for n, fid in enumerate(inputs)))
         state, error_type, message = "SUCCESS", "", ""
         db.execute("SAVEPOINT conversion_files")
         try:
             if self.conversion_fault:
                 raise ConversionFailure(self.conversion_fault, "Simulated exchange diagnostic: "+self.conversion_fault)
-            validator = VALIDATORS.get(self.type_codes.get(log["type"]))
+            type_code = self.type_codes.get(log["type"])
+            seed = next((s for s in self.seeds if s["typeId"]==log["type"]), {})
+            source_crs = seed.get("crs", "") if log["direction"]=="down" else json.loads(log["body"]).get("crs", "")
+            validator = self.validator_for(type_code, source_crs)
             if self.site_producer and log["direction"] == "down" and log["resource"] == SITE_RESOURCE:
                 validator = validate_producer_file
             if validator is None:
                 raise ConversionFailure("DataModelMappingMissError", "No conversion model registered for dataset")
             converted = []
-            for fid in json.loads(log["files"]):
+            for fid in inputs:
                 f = db.execute("SELECT name,sha,size FROM files WHERE id=?", (fid,)).fetchone()
                 if not f or not (self.blobs / f["sha"]).is_file():
                     raise ConversionFailure("DataFileDownloadError", "Conversion input unavailable")
@@ -271,15 +324,17 @@ class Platform:
                         digest.update(block)
                 if digest.hexdigest() != f["sha"]:
                     raise ConversionFailure("DataFileDownloadError", "Conversion input checksum differs")
-                validator(path)
-                output=self.convert_coordinates(db,log,path,fid,f["name"],validator)
-                if output==fid and log["direction"]=="down":
+                converted_path=self.validated_blob(path,validator)
+                converted_path=self.convert_coordinates(log,converted_path,validator)
+                output=fid
+                if converted_path!=path or log["direction"]=="down":
                     # The file resource in §4.8 and the post-conversion file in
                     # §4.10 are independent identities even if their bytes match.
                     output=uid("converted-file")
-                    db.execute("INSERT INTO files VALUES(?,?,?,?)",(output,f["name"],f["sha"],f["size"]))
+                    db.execute("INSERT INTO files VALUES(?,?,?,?)",
+                               (output,f["name"],converted_path.name,converted_path.stat().st_size))
                 converted.append(output)
-            if converted != json.loads(log["files"]):
+            if converted != inputs:
                 db.execute("UPDATE logs SET files=? WHERE id=?",(json.dumps(converted),log["id"]))
         except ConversionFailure as exc:
             state, error_type, message = "FAIL", exc.code, str(exc)
@@ -294,32 +349,25 @@ class Platform:
         db.execute("UPDATE logs SET checks=?,completed=? WHERE id=?", (3 if state == "SUCCESS" else 2, now(), log["id"]))
         return db.execute("SELECT * FROM conversion_results WHERE log_id=?", (log["id"],)).fetchone()
 
-    def convert_coordinates(self,db,log,path,fid,name,validator):
+    def convert_coordinates(self,log,path,validator):
         # The sender supplies the source CRS on upload and requests a target CRS
         # on download. A missing CRS keeps the local model's registered default.
         requested=(log["request_crs"] if log["direction"]=="down" else json.loads(log["body"]).get("crs",""))
         if not requested:
-            return fid
+            return path
         seed=next(s for s in self.seeds if s["typeId"]==log["type"])
         default=seed["crs"] or "EPSG:4326"
         if requested==default:
-            return fid
+            return path
         requested,registered=crs_code(requested),crs_code(default)
         if requested==registered:
-            return fid
+            return path
         if self.type_codes[log["type"]]!="VDB_1":
             raise ConversionFailure("DataModelMappingMissError","No coordinate transformation registered for this dataset")
         source,target=(registered,requested) if log["direction"]=="down" else (requested,registered)
-        data=reproject_wellheads(path,source,target)
-        sha=hashlib.sha256(data).hexdigest()
-        with tempfile.TemporaryDirectory(dir=self.root) as tmp:
-            output=Path(tmp)/"converted"
-            output.write_bytes(data)
-            validator(output)
-            self.save_blob(output,sha)
-        file_id=uid("converted-file")
-        db.execute("INSERT INTO files VALUES(?,?,?,?)",(file_id,name,sha,len(data)))
-        return file_id
+        output=self.write_converted_blob(partial(reproject_wellheads,path,source,target))
+        validator(output)
+        return output
 
     def statuses(self, db, ids):
         ids = strings(ids)
@@ -499,21 +547,22 @@ class Platform:
                     raise ConversionFailure("DataFileDownloadError","Synthetic source slice digest changed")
                 output=convert_source_slice(seed,raw)
                 output_sha=self.store_bytes(output)
-                validator=VALIDATORS[seed["typeCode"]]
-                validator(self.blobs/output_sha)
+                validator=self.validator_for(seed["typeCode"],item.get("crs",seed["crs"]))
+                output_sha=self.validated_blob(self.blobs/output_sha,validator).name
                 if item.get("crs"):
                     source_crs,target_crs=crs_code(item["crs"]),crs_code(seed["crs"] or "EPSG:4326")
                     if source_crs!=target_crs:
                         if seed["typeCode"]!="VDB_1":
                             raise ConversionFailure("DataModelMappingMissError","Scene coordinate conversion not registered")
-                        output=reproject_wellheads(self.blobs/output_sha,source_crs,target_crs)
-                        output_sha=self.store_bytes(output)
+                        output_sha=self.write_converted_blob(
+                            partial(reproject_wellheads,self.blobs/output_sha,source_crs,target_crs)).name
                         validator(self.blobs/output_sha)
                 current_id=json.loads(r["files"])[0]
                 current_file=db.execute("SELECT sha FROM files WHERE id=?",(current_id,)).fetchone()
                 if current_file["sha"]!=output_sha:
                     fid=uid("scene-file")
-                    db.execute("INSERT INTO files VALUES(?,?,?,?)",(fid,seed["fileName"],output_sha,len(output)))
+                    db.execute("INSERT INTO files VALUES(?,?,?,?)",
+                               (fid,seed["fileName"],output_sha,(self.blobs/output_sha).stat().st_size))
                     db.execute("UPDATE resources SET files=? WHERE id=?",(json.dumps([fid]),rid))
                 db.execute("UPDATE resources SET visible=1,created=? WHERE id=? AND visible=0",(now(),rid))
                 db.execute("INSERT OR REPLACE INTO scene_files VALUES(?,?,?,?)",(self.scene_batch,rid,source_sha,output_sha))

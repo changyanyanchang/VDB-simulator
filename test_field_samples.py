@@ -15,6 +15,36 @@ from local_field_samples import local_field_samples
 
 
 class FieldCoverageTests(unittest.TestCase):
+    def test_known_local_project_types(self):
+        from local_field_samples import validate_local_fields
+        data=local_field_samples()
+        for key,value in (("22",None),("23",True),("23",0.001),("86","MD"),("89",123),
+                          ("90",False),("97",[float("inf")]),("150"," "),("153",[]),
+                          ("161",[]),("162","层"),("163",1),("165",False)):
+            with self.subTest(field=key), self.assertRaisesRegex(ValueError,key):
+                validate_local_fields({**data,key:value})
+        validate_local_fields({**data,"23":-0.01,"97":[None,-999,0],"162":[],"165":"001"})
+
+    def test_local_evidence_rules(self):
+        from local_field_samples import EVIDENCE_TYPES, validate_local_evidence
+        values=local_field_samples()
+        for category in EVIDENCE_TYPES:
+            example={**values,"170":category,"171":"测"*64,"172":"岩"*1000,"173":"𠀀"*128}
+            validate_local_evidence(example)
+            if category!="测井相":
+                del example["173"]
+                validate_local_evidence(example)
+        for key in ("167","168","169","170","172","173"):
+            example=dict(values)
+            del example[key]
+            with self.subTest(missing=key), self.assertRaises(ValueError):
+                validate_local_evidence(example)
+        for key,value in (("167",123),("168",True),("169","155"),("168",140.501),
+                          ("169",float("inf")),("170","未登记类别"),("171","井"*65),
+                          ("172","岩"*1001),("172"," "),("173","𠀀"*129),("173","  ")):
+            with self.subTest(field=key), self.assertRaises(ValueError):
+                validate_local_evidence({**values,key:value})
+
     @classmethod
     def setUpClass(cls):
         cls.resources = group_resources()

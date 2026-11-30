@@ -44,7 +44,7 @@ python -B field_samples.py --output ../vdb-work/samples-01
 python -B protocol_evidence.py --output ../vdb-work/protocol-01
 ```
 
-统计表“Data_service（数据底座）”第 4–181 行共 25 个数据组、178 个数据项。生成结果保留原表行号、字段名、取值、单位、适用方向和该值的验证位置。原始二进制样本可在 `inputs/` 中直接检查。另有本地对象和交换绑定样本。已开放的 19 张 JSON 数据集模型表共 340 个标准键，其中 337 个可构造有类型的线路值。3 个缺少类型定义的键仅作为本地候选。所有井、井筒、深度、坐标、文件和编号均为合成样本。
+统计表“Data_service（数据底座）”第 4–181 行共 25 个数据组、178 个数据项。生成结果保留原表行号、字段名、取值、单位、适用方向和验证位置。原始二进制样本位于 `inputs/`，本地对象和交换绑定另附样本。已开放的 19 张 JSON 模型表共 340 个标准键，交换标准给出 335 个键的类型，项目表补充 2 个字符串类型。VDB_314 的 3 个键缺少类型定义，收到非空值时保留待核对。所有样本均为合成数据。[逐组规则与附件位置](WORKBOOK_RULES.md)
 
 | 输出 | 用途 |
 |---|---|
@@ -57,6 +57,12 @@ python -B protocol_evidence.py --output ../vdb-work/protocol-01
 
 ```sh
 python -B verify_workbooks.py "<岩相古地理-VDB数据项表-V1.xlsx>" "<VDB二期数据交换标准格式_V2.3-20260918.xlsx>"
+```
+
+在完成下文的全组收发后，可在同一命令中追加 `--protocol "<专业软件接入VDB接口开发文档_V2.7.pdf>" --acceptance ../vdb-work/groups-01 --review-output ../vdb-work/review-fields-01`，导出逐项审阅、模型字段和待确认清单。下列命令把相同的缺字段、错类型和边界值文件分别交给平台及底座的原生解析器，并逐例记录两端判断。
+
+```sh
+python -B field_rule_matrix.py --native-batch "<build>/vdb_codec_tests.exe" --output ../vdb-work/field-rules-01
 ```
 
 结构化成果按登记模型写 UTF-8 JSON 文件。测井曲线与三维地震体传 LAS、SEG-Y 原件。场景推送、软件下载、软件上传分别按统计表 H/I/J 三列判定。未取得独立登记的组在本地建立样本并验证限制。GeoScope 风格的井分层样本使用虚构的井名、层名和深度，验证“来源软件转换成功、岩相分层模型缺字段”的实际差异。

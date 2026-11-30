@@ -10,7 +10,7 @@ from pathlib import Path
 from a02_samples import UNCONFIRMED_STANDARD
 from fixtures import fixture_manifest, group_resources
 from group_expectations import FIELDS, GROUPS, STANDARD_FIELDS
-from local_field_samples import local_field_samples, local_map_files
+from local_field_samples import local_field_samples, local_map_files, validate_local_fields
 
 
 def require(ok, message):
@@ -101,6 +101,7 @@ def fixture_metadata(resource):
 
 
 def build_samples(resources, local_values, metadata=None):
+    validate_local_fields(local_values)
     groups = {g["sourceRow"]: g for g in GROUPS}
     by_code = {r["typeCode"]: r for r in resources}
     json_rows = {c: json.loads(r["content"]) for c, r in by_code.items() if r["dataType"] == "json"}
@@ -192,28 +193,15 @@ def write_reports(root, samples, resources, *, acceptance=False, local_readback=
 
 
 def write_pending_report(root, samples, standard):
+    from workbook_review import EXTRA_PENDING, pending_notes
     field_definitions = {f["row"]: f for f in FIELDS}
-    notes = {
-        27: "项目编码 Top_MD 与本组标准 MD 是同一层顶测深；双键同时出现须一致。",
-        31: "项目标注待确认，二期井分层标准列 STRATA_LEVEL 为必填。",
-        48: "项目列 string，井斜表将 Hor_Branch_Num 列为 int；样本按文件模型取整数，保留该差异。",
-        134: "下载仅验证有序点和原始标记；闭环、环组、空洞和拓扑含义仍待确认。",
-        137: "项目列 int，A02 按字符串保留主测线编号和前导零。",
-        138: "项目列 int，A02 按字符串保留联络测线编号和前导零。",
-        142: "项目深度域 Z 的单位是 m，A02 数据集页列 ms；保留原值，未换算。",
-        181: "本地修订可核实；平台版本和本地修订之间的映射待登记。",
-    }
     fields = []
     for s in samples:
         n = s["row"]
         declaration = field_definitions[n]
-        reasons = []
+        reasons = pending_notes(n, declaration["requirement"], declaration["codeA01"])
         if s["carrier"] == "project-local":
             reasons.append("使用工作站本地样例；该项没有已启用的独立文件交换定义。")
-        if declaration["requirement"] == "待确认" or declaration["codeA01"] == "待确认":
-            reasons.append("A01 对字段约束或标准编码注明待确认。")
-        if n in notes:
-            reasons.append(notes[n])
         if reasons:
             fields.append({"row": n, "group": s["dataset"], "field": s["label"], "reasons": reasons,
                            "sample": s["value"]})
@@ -225,7 +213,9 @@ def write_pending_report(root, samples, standard):
                                "scope": g["kind"], "directionsWithoutFormat": unresolved,
                                "independentRegistrationAvailable": g["kind"] == "dataset" and g["download"] != "待确认"})
     pending = {"projectFields": fields, "datasetDirectionsAndRegistration": directions,
-               "untypedStandardKeys": [s for s in standard if s["carrier"] == "candidate-only"]}
+               "untypedStandardKeys": [s for s in standard if s["carrier"] == "candidate-only"],
+               "crossFieldDecisions": [dict(group=g, field=f, location=loc, reason=why)
+                                       for g,f,loc,why in EXTRA_PENDING]}
     (root / "pending-fields-and-directions.json").write_text(
         json.dumps(pending, ensure_ascii=False, indent=2), encoding="utf-8")
 

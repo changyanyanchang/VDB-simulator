@@ -1,8 +1,38 @@
 """WKT1 profiles and the synthetic wellhead registration's horizontal-coordinate conversion."""
-import json
 import math
+from decimal import Decimal
 
-from conversion import ConversionFailure
+from conversion import ConversionFailure, _json_records, json_value
+
+
+# The fixture is an explicitly registered relative-to-wellhead displacement model.
+# The two A02 displacement columns alone cannot establish that convention.
+SYNTHETIC_SURVEY_ORIGINS = [{
+    "wellName": "SYN-01", "wellboreName": "SIDE-1", "crs": "EPSG:32650", "unit": "m",
+    "offsetReference": "wellhead", "x": 501450.25, "y": 3320410.75,
+}]
+
+
+def index_survey_origins(registrations):
+    if not isinstance(registrations, list):
+        raise ValueError("Survey origins must be a list")
+    result = {}
+    for origin in registrations:
+        if (not isinstance(origin, dict) or
+                set(origin) != {"wellName", "wellboreName", "crs", "unit", "offsetReference", "x", "y"} or
+                not all(isinstance(origin[k], str) and origin[k].strip() for k in ("wellName", "wellboreName")) or
+                origin["unit"] != "m" or origin["offsetReference"] != "wellhead" or
+                not all(type(origin[k]) in (int, float, Decimal) and math.isfinite(origin[k]) for k in ("x", "y"))):
+            raise ValueError("Invalid projected metre survey-origin registration")
+        code = crs_code(origin["crs"])
+        if code not in ("32650", "3857"):
+            raise ValueError("A survey origin requires a registered projected metre CRS")
+        key = (origin["wellName"], origin["wellboreName"])
+        by_name = result.setdefault(code, {})
+        if key in by_name:
+            raise ValueError("Duplicate well and wellbore in a survey-origin registration")
+        by_name[key] = (Decimal(str(origin["x"])), Decimal(str(origin["y"])))
+    return result
 
 
 GEOGRAPHIC = 'GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433],AUTHORITY["EPSG","4326"]]'
@@ -55,16 +85,18 @@ def projected_xy(lon, lat, code):
     return x,y
 
 
-def reproject_wellheads(path, source, target):
-    if path.stat().st_size > 32*1024*1024:
-        raise ConversionFailure("TransRecordsError", "Local projection profile exceeds memory budget")
-    rows = json.loads(path.read_text(encoding="utf-8"))
-    for row in rows:
-        if row.get("Horizontal_coordinate_system") and crs_code(row["Horizontal_coordinate_system"]) != source:
-            raise ConversionFailure("SoftDataFormatError", "Declared source coordinates conflict with file")
-        if any(type(row.get(k)) not in (float,int) for k in ("Longitude","Latitude")):
-            raise ConversionFailure("SoftDataFormatError", "Registered coordinate control fields absent")
-        x,y=projected_xy(row["Longitude"],row["Latitude"],target)
-        row.update(X=round(x,4),Y=round(y,4),Horizontal_coordinate_system="EPSG:"+target,
-                   Coord_Units="degree" if target=="4326" else "m")
-    return json.dumps(rows,ensure_ascii=False,allow_nan=False,separators=(",",":")).encode("utf-8")
+def reproject_wellheads(path, source, target, output):
+    output.write("[")
+    with path.open(encoding="utf-8-sig") as stream:
+        for index, row in enumerate(_json_records(stream)):
+            if row.get("Horizontal_coordinate_system") and crs_code(row["Horizontal_coordinate_system"]) != source:
+                raise ConversionFailure("SoftDataFormatError", "Declared source coordinates conflict with file")
+            if any(type(row.get(k)) not in (Decimal, int) for k in ("Longitude","Latitude")):
+                raise ConversionFailure("SoftDataFormatError", "Registered coordinate control fields absent")
+            x,y=projected_xy(float(row["Longitude"]),float(row["Latitude"]),target)
+            row.update(X=round(x,4),Y=round(y,4),Horizontal_coordinate_system="EPSG:"+target,
+                       Coord_Units="degree" if target=="4326" else "m")
+            if index:
+                output.write(",")
+            output.write(json_value(row))
+    output.write("]\n")

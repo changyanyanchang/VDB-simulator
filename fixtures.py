@@ -6,7 +6,7 @@ import struct
 from geology_fixtures import NO_SCENE, NO_UPLOAD, geology_records
 from local_field_samples import local_field_samples
 
-VERSION = "3"
+VERSION = "4"
 
 
 def _strata(bore, layer, level, top, bottom):
@@ -17,6 +17,7 @@ def _strata(bore, layer, level, top, bottom):
         "STRATA_LEVEL": level,
         "MD": top,
         "Bottom_MD": bottom,
+        "Measure_Thickness": bottom - top,
         "Longitude": 117.0,
         "Latitude": 30.0,
     }
@@ -109,7 +110,7 @@ def _legacy_resources():
 
 
 def seed_resources():
-    """All 23 resources. Preserve the original four resource IDs, bytes, order and filename contracts."""
+    """All 23 resources. Preserve the original resource IDs, order and filename contracts."""
     records = _legacy_resources()
     for number, rows in geology_records().items():
         code = f"VDB_{number}"

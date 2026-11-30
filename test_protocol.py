@@ -148,7 +148,7 @@ class ProtocolTest(unittest.TestCase):
         # Six A02 required fields, each optional attribute may be absent. Extra A02
         # fields and valid zero/negative numbers exercise data outside the seeded wells.
         strata={"Well_Name":"OTHER","Strata_Name":"L2","STRATA_LEVEL":"段","Bottom_MD":0,
-                "Longitude":-3.1,"Latitude":0,"Strata_Contact":"unconformable","True_Vertical_Depth":-1}
+                "Longitude":-3.1,"Latitude":0,"TVDSS":0,"Strata_Contact":"unconformable","True_Vertical_Depth":-1}
         payload=json.dumps([strata],ensure_ascii=False).encode()
         f=self.multipart("/exchange/uploadFile",[("fileContent","x.json",payload)])
         direct={"typeId":"sim-strata","bo":"SYN-01-SIDE","bot":"wellbore","resourceName":"test","resourceId":"result","fileIds":f}

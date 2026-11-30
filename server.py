@@ -12,6 +12,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from decimal import Decimal
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 import direct_delivery
 from conversion import ERROR_TYPES
@@ -54,9 +55,9 @@ class Simulator:
     def __init__(self,directory,prepublish,lose_first,delegated_ticket=None,profile="standard",
                  mapping_body="array",crs_parameters="query",software=SOFTWARE,version=VERSION,
                  scene_batch=SCENE_BATCH,failed_scene_resources=(),required_metadata=False,conversion_fault=None,
-                 multipart_numbers="integer",strata_members=()):
+                 multipart_numbers="integer",strata_members=(),survey_origins=None):
         self.store=Platform(directory,prepublish,profile,scene_batch,failed_scene_resources,required_metadata,
-                            conversion_fault,multipart_numbers,strata_members)
+                            conversion_fault,multipart_numbers,strata_members,survey_origins)
         self.software, self.version = software, version
         self.mapping_body, self.crs_parameters = mapping_body, crs_parameters
         self.lose_first=lose_first
@@ -430,11 +431,19 @@ def main():
                         help="Registered §4.14.1 size encoding (parameter types or example strings)")
     parser.add_argument("--strata-members",nargs=2,default=[],metavar=("FIRST","SECOND"),
                         help="Register an explicit two-member upload contract for VDB_3, in order")
+    parser.add_argument("--survey-origins",type=Path,
+                        help="JSON registrations of confirmed projected metre wellheads and displacement bases")
     parser.add_argument("--fail-scene-resource",action="append",default=[],metavar="RESOURCE_ID",
                         help="Accept a scene push but return FAIL for this source in §4.24")
     parser.add_argument("--tls-cert",type=Path,help="PEM server certificate, optionally followed by intermediates")
     parser.add_argument("--tls-key",type=Path,help="PEM private key for the ephemeral local test service")
     args=parser.parse_args()
+    survey_origins = None
+    if args.survey_origins:
+        with args.survey_origins.open(encoding="utf-8-sig") as stream:
+            survey_origins = json.load(stream, parse_float=Decimal)
+        if not isinstance(survey_origins, list):
+            parser.error("--survey-origins must supply an array of explicit registrations")
     if args.simulate_cec and args.wait_for_grant:
         parser.error("--simulate-cec generates its own grant; choose one provisioning mode")
     grant=os.environ.pop("PALEO_VDB_TEST_DELEGATED_TICKET",None) if args.wait_for_grant else None
@@ -462,7 +471,7 @@ def main():
         state=Simulator(args.state,not args.wait_for_scene,args.lose_first_submit_reply,grant,args.profile,
                         args.mapping_body,args.crs_parameters,args.software,args.software_version,
                         args.scene_batch,args.fail_scene_resource,args.require_metadata,args.conversion_error,
-                        args.multipart_numbers,args.strata_members)
+                        args.multipart_numbers,args.strata_members,survey_origins)
         scheme="https" if args.tls_cert else "http"
         state.base=f"{scheme}://127.0.0.1:{api.server_port}{PREFIX}"
         if args.simulate_cec:

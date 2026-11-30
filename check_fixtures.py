@@ -31,6 +31,11 @@ def verify_matrix(scratch):
         for key in sorted(mandatory):
             incomplete = dict(rows[0])
             del incomplete[key]
+            if group["code"] == "VDB_1" and key == "Well_Name" and incomplete.get("Wellbore_Name"):
+                # A02 井头信息 L3 supplies either name from the other.
+                scratch.write_text(json.dumps([incomplete], ensure_ascii=False), encoding="utf-8")
+                validate_json_file(scratch, code=group["code"])
+                incomplete.pop("Wellbore_Name")
             scratch.write_text(json.dumps([incomplete], ensure_ascii=False), encoding="utf-8")
             try:
                 validate_json_file(scratch, code=group["code"])
@@ -48,15 +53,15 @@ def verify_matrix(scratch):
 
 def verify(executable):
     # A change to these bytes requires an explicit fixture-version decision.
-    expected_v1 = {
-        "90071992547409931": "5fd4a47f3008e0013cc29545e65ecb3a98e52e269f61aa91ee944a1d5be3a80e",
+    expected_v4 = {
+        "90071992547409931": "d7e41e0ee9eb00582a057fc907d067d2553411ffdc713b7866af303b71f10260",
         "90071992547409932": "7821731ef7fa19499149f6c7e0fe9b0f445691a9f4a878476a4f5973f9d78df7",
         "90071992547409933": "7a627f4daa8cc6652ad9f95373d0872869f22c17e6e7a621901f4d62e6fe6a56",
-        "90071992547409934": "718b3ac736785d4af3768b003e652b771c2484b75648363df11ac6b5f167f43b",
+        "90071992547409934": "70bcfe5548581df5e54ec341074aead58f6e09e50a00c8ad0b8f49de602f87c8",
     }
     data = seed_resources()
-    original = {r["resourceId"]: r["sha256"] for r in data if r["resourceId"] in expected_v1}
-    if VERSION != "3" or original != expected_v1 or len({r["resourceId"] for r in data}) != len(data):
+    original = {r["resourceId"]: r["sha256"] for r in data if r["resourceId"] in expected_v4}
+    if VERSION != "4" or original != expected_v4 or len({r["resourceId"] for r in data}) != len(data):
         raise ValueError("unexpected fixture version, resource identity or SHA-256")
     with tempfile.TemporaryDirectory(prefix="paleo-vdb-fixtures-") as temp:
         verify_matrix(Path(temp) / "incomplete.tmp")

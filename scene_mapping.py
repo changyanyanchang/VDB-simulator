@@ -1,7 +1,8 @@
 """Local scene-source wire model and the declared A01 column O field correspondences."""
 import json
+from decimal import Decimal
 
-from conversion import ConversionFailure, STANDARD
+from conversion import ConversionFailure, STANDARD, json_value
 
 
 # Only explicit scene column codes from A01 rows with a confirmed scene direction.
@@ -48,11 +49,11 @@ def encode_records(raw, fields):
             raise ValueError("duplicate scene field")
         return result
     try:
-        rows=json.loads(raw,object_pairs_hook=unique)
+        rows=json.loads(raw,object_pairs_hook=unique,parse_float=Decimal)
         if not isinstance(rows,list) or not rows:
             raise ValueError("scene slice must contain records")
         output=[{fields[k]:v for k,v in record.items()} for record in rows]
-        return (json.dumps(output,ensure_ascii=False,separators=(",",":"),allow_nan=False)+"\n").encode()
+        return (json_value(output)+"\n").encode()
     except (KeyError,AttributeError,ValueError,UnicodeError) as exc:
         raise ConversionFailure("DataModelMappingMissError","Scene slice does not match the registered field mapping") from exc
 
