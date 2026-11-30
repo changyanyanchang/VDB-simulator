@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.venv/
+.coverage
+/state/
+/evidence/
+/certs/
+/build/
+/dist/
+*.sqlite*
+*.db
+*.key
+*.pem
+*.crt
+local-cec-sms.json
+server-ready.json
