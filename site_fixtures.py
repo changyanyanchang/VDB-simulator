@@ -6,6 +6,38 @@ from conversion import ConversionFailure, STANDARD, _json_records
 
 
 SITE_RESOURCE = "sim-tops-review"
+GEOSCOPE_SOFTWARE = "GeoScope"
+GEOSCOPE_VERSION = "4.0.1"
+
+# The two §4.3 directories in the handbook have the same code/name pairs.
+# Synthetic IDs belong only to this profile and never identify on-site resources.
+GEOSCOPE_CATALOG = (
+    ("VDB_1", "井头信息"), ("VDB_3", "井分层"), ("VDB_4", "井斜数据"),
+    ("VDB_5", "测井曲线"), ("VDB_16", "时深关系"), ("VDB_301", "断层_时间域_3D"),
+    ("VDB_302", "断层_深度域_3D"), ("VDB_303", "断层_时间域_2D"),
+    ("VDB_304", "断层_深度域_2D"), ("VDB_305", "层位网格_时间域"),
+    ("VDB_306", "层位网格_深度域"), ("VDB_308", "断层多边形"),
+    ("VDB_313", "解释层位_时间域_3D"), ("VDB_314", "解释层位_深度域_3D"),
+    ("VDB_315", "解释层位_时间域_2D"), ("VDB_316", "解释层位_深度域_2D"),
+    ("VDB_2201", "地震数据"), ("VDB_2205", "岩性"), ("VDB_2206", "油水解释"),
+    ("VDB_2208", "断层多边形-地震解释体"), ("VDB_2216", "原油性质"),
+    ("VDB_2217", "地震子波"), ("VDB_2268", "地震子波1026"),
+)
+
+
+def geoscope_catalog():
+    rows = []
+    for code, name in GEOSCOPE_CATALOG:
+        tops = code == "VDB_3"
+        # Only the well-top model's owner and metadata were verified on site.
+        # Other entries support discovery, without a fabricated owner or resource.
+        rows.append({
+            "typeId": "sim-strata" if tops else f"sim-geoscope-{code.lower()}",
+            "typeCode": code, "typeName": name, "typePath": f"/sim/geoscope/{code}",
+            "isTable": int(tops or code in STANDARD), "botPts": {"井筒": [name]} if tops else {},
+            "metaFeilds": [{"bot": "井筒", "ptCode": None, "metaDataDtos": []}] if tops else [],
+        })
+    return rows
 
 
 def site_sample():

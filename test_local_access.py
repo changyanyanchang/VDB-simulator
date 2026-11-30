@@ -20,7 +20,7 @@ class CecLifecycleTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             now = [1.]
             access = LocalAccess(root, lambda: now[0])
-            platform = SimpleNamespace(granted=threading.Event())
+            platform = SimpleNamespace(granted=threading.Event(), tickets={})
             def challenge():
                 result = access.dispatch("/local-cec/login", {"login": TEST_LOGIN, "password": TEST_PASSWORD}, platform)
                 sms = json.loads(access.mailbox.read_text())
@@ -67,7 +67,7 @@ class CecLifecycleTest(unittest.TestCase):
                                         headers={"Ticket": ticket})
                     return json.loads(raw)
                 identity = dict(software=SOFTWARE, softwareVersion=VERSION)
-                self.assertNotEqual(post("/getTicket", identity)["code"], 0)
+                self.assertEqual(post("/getTicket", identity), {"code": 1, "data": None, "msg": "Credential not found"})
                 self.assertNotEqual(post("/local-cec/login", {"login": TEST_LOGIN, "password": "wrong"})["code"], 0)
                 issued = post("/local-cec/login", {"login": TEST_LOGIN, "password": TEST_PASSWORD})["data"]
                 sms = json.loads((state / "local-cec-sms.json").read_text())
@@ -86,7 +86,9 @@ class CecLifecycleTest(unittest.TestCase):
                     self.assertEqual(post("/local-cec/" + action, auth)["code"], 0)
                     self.assertNotEqual(post("/getTicket", identity)["code"], 0)
                     self.assertNotEqual(catalog(response["ticket"])["code"], 0)
+                    self.assertNotEqual(post("/save", grant)["code"], 0)
                 self.assertEqual(post("/save", post("/local-cec/grant", auth)["data"])["code"], 0)
+                self.assertNotEqual(catalog(response["ticket"])["code"], 0)
                 self.assertEqual(catalog(post("/getTicket", identity)["data"]["ticket"])["code"], 0)
                 self.assertEqual(post("/local-cec/logout", auth)["code"], 0)
                 self.assertNotEqual(post("/local-cec/connect", auth)["code"], 0)

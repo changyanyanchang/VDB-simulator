@@ -31,7 +31,23 @@ FIXTURE_LOGIN="sim-workstation-operator"
 class LocalServer(ThreadingHTTPServer):
     daemon_threads=True
     def __init__(self,port):
+        self.tls_context=None
         super().__init__(("127.0.0.1",port),Handler)
+
+    def process_request_thread(self, request, client_address):
+        if self.tls_context is not None:
+            access=self.simulator.access
+            if access is not None and not access.tunnel_open():
+                # A workstation with no simulated route cannot negotiate business TLS.
+                self.shutdown_request(request)
+                return
+            try:
+                request.settimeout(10)
+                request=self.tls_context.wrap_socket(request, server_side=True)
+            except OSError:
+                self.shutdown_request(request)
+                return
+        super().process_request_thread(request, client_address)
 
 
 class Simulator:
@@ -117,13 +133,17 @@ class Handler(BaseHTTPRequestHandler):
             require(all(len(v)==1 for v in params.values()),"duplicate query parameter")
             query={k:v[0] for k,v in params.items()}
             if state.access is not None:
+                if self.server.helper and addr.path=="/local-cec/status":
+                    route=addr.path
+                    require(method=="POST" and not query,"invalid test CEC request")
+                    shape(read_json(self), ())
+                    self.reply({"instanceId":state.instance_id, "base":state.base,
+                                "tunnelOpen":state.access.tunnel_open()})
+                    return
                 if self.server.helper and addr.path in CEC_ROUTES:
                     route=addr.path
                     require(method=="POST" and not query,"invalid test CEC request")
                     self.reply(state.access.dispatch(route,read_json(self),state))
-                    return
-                if addr.path!="/logout" and not state.access.tunnel_open():
-                    self.reply(None,503,1,"local CEC tunnel is closed")
                     return
             if self.server.helper:
                 require(method=="POST" and not query and addr.path in ("/getTicket","/save","/decryptTicket","/logout"),"unknown helper request")
@@ -146,11 +166,13 @@ class Handler(BaseHTTPRequestHandler):
                 if route=="/save":
                     require(state.provisioning,"no delegated test grant is pending")
                     shape(data,("domain","ticket","loginName"))
-                    require(data["domain"]==state.base and data["loginName"]==FIXTURE_LOGIN
-                            and isinstance(data["ticket"],str)
-                            and hmac.compare_digest(data["ticket"].encode(),state.tickets["workstation"].encode()),
-                            "grant does not match local simulation")
-                    state.granted.set()
+                    with (state.access.lock if state.access else state.lock):
+                        require(state.access is None or state.access.connected,"local CEC tunnel is closed")
+                        require(data["domain"]==state.base and data["loginName"]==FIXTURE_LOGIN
+                                and isinstance(data["ticket"],str)
+                                and hmac.compare_digest(data["ticket"].encode(),state.tickets["workstation"].encode()),
+                                "grant does not match local simulation")
+                        state.granted.set()
                     self.reply(None,msg="保存成功（Save success）")
                     return
                 shape(data,("software","softwareVersion"))
@@ -174,6 +196,9 @@ class Handler(BaseHTTPRequestHandler):
                     "/resource/pageBosByArea","/resource/pageBosByBot","/projectBoRelInfo/getProjectList",
                     "/crs/getCrsListByPage","/softScenarioMapping/queryDatasetMapping","/softScenarioMapping/queryDataItems"):
                 route=endpoint
+            if state.access is not None and not state.access.tunnel_open():
+                self.reply(None,503,1,"local CEC tunnel is closed")
+                return
             if (method,endpoint)==("GET","/user/generateVDBTicket"):
                 shape(query,("software","softwareVersion"))
                 require(query["software"] in (PLATFORM_SOFTWARE,state.software) and query["softwareVersion"]==state.version,"unknown simulated registration")
@@ -190,7 +215,7 @@ class Handler(BaseHTTPRequestHandler):
             if state.access is not None and role in ("workstation","recipient") and not state.granted.is_set():
                 self.reply(None,401,1,"workstation grant required")
                 return
-            if state.store.profile=="site-sample" and role=="workstation" and (method,endpoint)==("POST","/basic/relatedSoftwareList"):
+            if state.store.site_producer and role=="workstation" and (method,endpoint)==("POST","/basic/relatedSoftwareList"):
                 self.reply(None,500,1,"simulated related-software service unavailable")
                 return
             with state.store.session() as db:
@@ -391,13 +416,13 @@ def main():
     parser.add_argument("--lose-first-submit-reply",action="store_true")
     parser.add_argument("--wait-for-grant",action="store_true",help="Require a matching synthetic /save before the first helper session")
     parser.add_argument("--simulate-cec",action="store_true",help="Require a synthetic login, SMS challenge, local tunnel and helper grant")
-    parser.add_argument("--profile",choices=("standard","site-sample"),default="standard")
+    parser.add_argument("--profile",choices=("standard","site-sample","geoscope-catalog"),default="standard")
     parser.add_argument("--mapping-body",choices=("array","object"),default="array",
                         help="Choose the local §4.22 example-array or table-object layout")
     parser.add_argument("--crs-parameters",choices=("query","body"),default="query",
                         help="Choose the local §4.19 parameter-table or JSON example layout")
-    parser.add_argument("--software",default=SOFTWARE,help="Registered synthetic sender software code")
-    parser.add_argument("--software-version",default=VERSION,help="Registered synthetic software version")
+    parser.add_argument("--software",help="Registered synthetic sender software code")
+    parser.add_argument("--software-version",help="Registered synthetic software version")
     parser.add_argument("--scene-batch",default=SCENE_BATCH,help="Batch supplied by the simulated scene coordinator")
     parser.add_argument("--require-metadata",action="store_true",help="Register a mandatory synthetic reviewRef upload field")
     parser.add_argument("--conversion-error",choices=ERROR_TYPES,help="Return this §5.2 diagnostic in terminal conversion logs")
@@ -417,6 +442,14 @@ def main():
         parser.error("--wait-for-grant needs a synthetic ticket from the local test launcher")
     if bool(args.tls_cert)!=bool(args.tls_key):
         parser.error("--tls-cert and --tls-key must be supplied together")
+    if args.profile=="geoscope-catalog":
+        from site_fixtures import GEOSCOPE_SOFTWARE, GEOSCOPE_VERSION
+        if args.software not in (None,GEOSCOPE_SOFTWARE) or args.software_version not in (None,GEOSCOPE_VERSION):
+            parser.error("the geoscope-catalog profile requires its exact recorded software and version")
+        args.software, args.software_version = GEOSCOPE_SOFTWARE, GEOSCOPE_VERSION
+    else:
+        args.software = SOFTWARE if args.software is None else args.software
+        args.software_version = VERSION if args.software_version is None else args.software_version
     if not args.software.strip() or args.software==PLATFORM_SOFTWARE or not args.software_version.strip():
         parser.error("choose a distinct nonempty synthetic sender identity and version")
     if args.fail_scene_resource and not args.wait_for_scene:
@@ -439,7 +472,10 @@ def main():
         for server,is_helper in ((helper,True),(api,False)):
             server.simulator=state
             server.helper=is_helper
-        ready={"helperPort":helper.server_port,"apiPort":api.server_port,"base":state.base,"pid":os.getpid()}
+        state.instance_id=secrets.token_hex(16)
+        ready={"helperPort":helper.server_port,"apiPort":api.server_port,"base":state.base,"pid":os.getpid(),
+               "instanceId":state.instance_id,"accessMode":"cec" if args.simulate_cec else
+               ("delegated" if args.wait_for_grant else "preauthorized")}
         helper_thread=threading.Thread(target=helper.serve_forever,daemon=True)
         helper_thread.start()
         if args.ready_file:

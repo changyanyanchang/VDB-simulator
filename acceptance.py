@@ -4,6 +4,7 @@ import hashlib
 import http.client
 import json
 import os
+import ssl
 import sqlite3
 import subprocess
 import sys
@@ -11,7 +12,7 @@ import tempfile
 import time
 from contextlib import closing
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 from server import LOCAL_PLATFORM_SESSION, PLATFORM_SOFTWARE, PREFIX
 from store import PROJECT, SCENARIO, SCENE_BATCH, SOFTWARE, VERSION
@@ -26,13 +27,26 @@ def check(condition, detail):
 
 
 class LocalPeer:
-    def __init__(self, port):
+    def __init__(self, port, trust_anchor=None, *, prefix=PREFIX):
         self.port=port
         self.ticket=""
+        self.prefix=prefix
+        self.trust = ssl.create_default_context(cafile=str(trust_anchor)) if trust_anchor else None
+
+    @classmethod
+    def from_endpoint(cls, ready, trust_anchor=None):
+        base = urlsplit(ready["base"])
+        check(base.scheme == ("https" if trust_anchor else "http") and base.hostname == "127.0.0.1"
+              and base.port == ready["apiPort"] and not base.username and not base.password
+              and base.path.startswith("/") and not base.query and not base.fragment,
+              "Unexpected simulator endpoint or TLS configuration")
+        return cls(base.port, trust_anchor, prefix=base.path.rstrip("/"))
 
     def call(self, method, path, value=None, *, raw=False, headers=None, expect_rejection=False):
         # Direct loopback socket; neither HTTP proxies nor redirects are followed.
-        with closing(http.client.HTTPConnection("127.0.0.1",self.port,timeout=20)) as client:
+        connection = (http.client.HTTPSConnection("127.0.0.1", self.port, context=self.trust, timeout=20)
+                      if self.trust else http.client.HTTPConnection("127.0.0.1", self.port, timeout=20))
+        with closing(connection) as client:
             h=dict(headers or {})
             body=None
             if self.ticket:
@@ -40,7 +54,7 @@ class LocalPeer:
             if value is not None:
                 h["Content-Type"]="application/json"
                 body=json.dumps(value,ensure_ascii=False).encode("utf-8")
-            client.request(method,PREFIX+path,body=body,headers=h)
+            client.request(method,self.prefix+path,body=body,headers=h)
             reply=client.getresponse()
             data=reply.read()
             check(reply.status==200,f"{path} returned HTTP {reply.status}")
@@ -62,13 +76,21 @@ class LocalPeer:
             headers={"Authorization":"Bearer "+LOCAL_PLATFORM_SESSION})
 
 
-def start_server(tmp, helper_port, api_port, *, lose_first_submit_reply=True, delegated_ticket=None):
+def start_server(tmp, helper_port, api_port, *, lose_first_submit_reply=True, delegated_ticket=None,
+                 simulate_cec=False, tls_directory=None, profile=None):
     ready=tmp/"ready.json"
     command=[sys.executable,"-B",str(Path(__file__).with_name("server.py")),"--state",str(tmp/"platform"),
              "--helper-port",str(helper_port),"--port",str(api_port),"--ready-file",str(ready),
              "--wait-for-scene"]
     if lose_first_submit_reply:
         command.append("--lose-first-submit-reply")
+    if profile:
+        command.extend(["--profile", profile])
+    if simulate_cec:
+        check(delegated_ticket is None, "Simulated CEC owns grant issuance")
+        command.append("--simulate-cec")
+    if tls_directory:
+        command.extend(["--tls-cert", str(tls_directory / "server.pem"), "--tls-key", str(tls_directory / "server.key")])
     env=None
     if delegated_ticket is not None:
         command.append("--wait-for-grant")

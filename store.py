@@ -13,7 +13,7 @@ from uuid import uuid4
 from conversion import ConversionFailure, ERROR_TYPES, VALIDATORS
 from coordinate_models import crs_code, reproject_wellheads
 from fixtures import seed_resources
-from site_fixtures import SITE_RESOURCE, site_sample, validate_producer_file
+from site_fixtures import SITE_RESOURCE, geoscope_catalog, site_sample, validate_producer_file
 from scene_mapping import convert_source_slice, make_source_slice
 from protocol_io import ContractError, filename, integer, require, shape, string, strings
 
@@ -44,8 +44,9 @@ def page(rows, current, size):
 class Platform:
     def __init__(self, root, prepublish, profile="standard", scene_batch=SCENE_BATCH, failed_scene_resources=(),
                  required_metadata=False,conversion_fault=None,multipart_numbers="integer",strata_members=()):
-        require(profile in ("standard", "site-sample"), "unknown registration profile")
+        require(profile in ("standard", "site-sample", "geoscope-catalog"), "unknown registration profile")
         self.profile = profile
+        self.site_producer = profile in ("site-sample", "geoscope-catalog")
         self.scene_batch = string(scene_batch)
         self.failed_scene_resources = set(failed_scene_resources)
         self.required_metadata = required_metadata
@@ -107,7 +108,7 @@ class Platform:
                 uploads.update(row[0] for row in db.execute("SELECT id FROM files") if row[0] not in sources)
                 db.executemany("INSERT OR IGNORE INTO staged_uploads VALUES(?)",((fid,) for fid in uploads))
                 db.execute("INSERT INTO config VALUES('tracked_uploads','1')")
-            self.seeds = [site_sample()] if profile == "site-sample" else seed_resources()
+            self.seeds = [site_sample()] if self.site_producer else seed_resources()
             require(self.failed_scene_resources <= {s["resourceId"] for s in self.seeds if s["scene"]},
                     "unknown scene-failure fixture")
             self.type_codes = {s["typeId"]: s["typeCode"] for s in self.seeds}
@@ -174,6 +175,8 @@ class Platform:
         return sha
 
     def models(self, direction="download"):
+        if self.profile == "geoscope-catalog":
+            return geoscope_catalog()
         models = {}
         for item in self.seeds:
             if not item[direction]:
@@ -211,10 +214,10 @@ class Platform:
             if query.get("startTime","") > r["created"] or (query.get("endTime") and query["endTime"] < r["created"]):
                 continue
             result.append({**item,"creator":"sim-user","source":software,"createTime":r["created"],
-                           "typeName":"井分层" if self.profile=="site-sample" else item["typeId"],
-                           "workArea":"" if self.profile=="site-sample" else "Synthetic work area",
+                           "typeName":"井分层" if self.site_producer else item["typeId"],
+                           "workArea":"" if self.site_producer else "Synthetic work area",
                            "vdbFileId":json.loads(r["files"])[0],"epObject":item["bo"],"epObjectType":item["bot"]})
-        if self.profile == "site-sample" and not query.get("packageId"):
+        if self.site_producer and not query.get("packageId"):
             result = [row for row in result for _ in range(2)]
         return page(result, query["current"], query["size"])
 
@@ -250,7 +253,7 @@ class Platform:
             if self.conversion_fault:
                 raise ConversionFailure(self.conversion_fault, "Simulated exchange diagnostic: "+self.conversion_fault)
             validator = VALIDATORS.get(self.type_codes.get(log["type"]))
-            if self.profile == "site-sample" and log["direction"] == "down" and log["resource"] == SITE_RESOURCE:
+            if self.site_producer and log["direction"] == "down" and log["resource"] == SITE_RESOURCE:
                 validator = validate_producer_file
             if validator is None:
                 raise ConversionFailure("DataModelMappingMissError", "No conversion model registered for dataset")

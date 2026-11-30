@@ -2,10 +2,9 @@
 import argparse
 import csv
 import hashlib
-import http.client
 import json
 import os
-import secrets
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -14,10 +13,11 @@ from contextlib import closing
 from pathlib import Path
 
 from acceptance import LocalPeer, check, start_server
+from handshake_flow import establish_session, helper_response
+from local_tls import generate
 from fixtures import fixture_manifest, group_resources
 from group_expectations import GROUPS, STANDARD_FIELDS
 from field_samples import write_local_inputs
-from server import FIXTURE_LOGIN
 from store import PACKAGE, PROJECT, SCENARIO, SCENE_BATCH, SOFTWARE, VERSION
 
 
@@ -72,46 +72,18 @@ def prepare_inputs(root):
     return inputs
 
 
-def helper_request(ready, path, payload):
-    with closing(http.client.HTTPConnection("127.0.0.1", ready["helperPort"], timeout=10)) as connection:
-        connection.request("POST", path, json.dumps(payload), {"Content-Type": "application/json"})
-        response = connection.getresponse()
-        check(response.status == 200, f"Helper {path} HTTP {response.status}")
-        return json.loads(response.read())
-
-
-def provision_helper(ready, ticket, root):
-    identity = {"software": SOFTWARE, "softwareVersion": VERSION}
-    def missing():
-        reply = helper_request(ready, "/getTicket", identity)
-        check(reply["code"] == 1 and reply["msg"] == "Credential not found", "Unexpected unprovisioned helper state")
-    missing()
-    grant = {"domain": ready["base"], "ticket": ticket, "loginName": FIXTURE_LOGIN}
-    # A grant for a different path must not provision this workstation.
-    check(helper_request(ready, "/save", dict(grant, domain=ready["base"] + "/other"))["code"] == 1,
-          "Helper accepted an unregistered target")
-    missing()
-    check(helper_request(ready, "/save", grant)["code"] == 0, "Local grant rejected")
-    reply = helper_request(ready, "/getTicket", identity)
-    check(reply["code"] == 0 and all(reply["data"].get(k) == v for k,v in identity.items())
-          and reply["data"]["domain"] == ready["base"] and reply["data"]["ticket"] == ticket,
-          "Helper returned a different delegated session")
-    save(root / "helper-bootstrap.json", dict(identity, base=ready["base"], initial="Credential not found",
-         wrongTargetRejected=True, saved=True, verifiedTicket=True))
-
-
-def software_peer(ready):
-    value = helper_request(ready, "/getTicket", {"software": SOFTWARE, "softwareVersion": VERSION})
-    check(value["code"] == 0 and value["data"]["domain"] == ready["base"]
+def software_peer(ready, trust_anchor):
+    status, value = helper_response(ready, "/getTicket", {"software": SOFTWARE, "softwareVersion": VERSION})
+    check(status == 200 and value["code"] == 0 and value["data"]["domain"] == ready["base"]
           and value["data"]["software"] == SOFTWARE and value["data"]["softwareVersion"] == VERSION
           and isinstance(value["data"]["ticket"], str) and value["data"]["ticket"], "Invalid local helper session")
-    client = LocalPeer(ready["apiPort"])
+    client = LocalPeer.from_endpoint(ready, trust_anchor)
     client.ticket = value["data"]["ticket"]
     return client
 
 
-def scene_and_catalogs(inputs, ready, root):
-    client = software_peer(ready)
+def scene_and_catalogs(inputs, ready, root, trust_anchor):
+    client = software_peer(ready, trust_anchor)
     catalogs = {}
     for direction in ("download", "upload"):
         models = client.call("GET", "/resource/modelResources?upload=" + ("true" if direction == "upload" else "false"))
@@ -120,7 +92,7 @@ def scene_and_catalogs(inputs, ready, root):
         check({code: m["typeId"] for code, m in actual.items()} == expected, f"Incorrect {direction} grants")
         catalogs[direction] = sorted(expected)
     save(root / "catalogs.json", catalogs)
-    platform = LocalPeer(ready["apiPort"])
+    platform = LocalPeer.from_endpoint(ready, trust_anchor)
     platform.login()
     batch_query = "/pushDataMsg/resourceList?pushDataBachId=" + SCENE_BATCH
     check(platform.call("POST", batch_query) == [], "Expected an empty scene batch")
@@ -199,8 +171,8 @@ def platform_audit(root, inputs, received):
     return grouped
 
 
-def refused_uploads(ready, inputs, work):
-    software = software_peer(ready)
+def refused_uploads(ready, inputs, work, trust_anchor):
+    software = software_peer(ready, trust_anchor)
     rejections = {}
     for code, group in inputs.items():
         if not group["upload"]:
@@ -327,23 +299,39 @@ def record_field_coverage(root, inputs, work, received, local_readback):
                   acceptance=True, local_readback=local_readback)
 
 
-def run(driver, agent, root):
+def run(driver, agent, root, tls_mode="self-signed"):
     inputs = prepare_inputs(root)
-    grant = secrets.token_urlsafe(32)
-    server, ready = start_server(root, 0, 0, lose_first_submit_reply=False, delegated_ticket=grant)
+    with tempfile.TemporaryDirectory(prefix="vdb-acceptance-cert-") as temporary:
+        certs = Path(temporary) / "profile"
+        generate(certs, tls_mode)
+        # Keep public trust material for reproduction. The private key is temporary.
+        anchor = root / "trust.crt"
+        shutil.copyfile(certs / "trust.crt", anchor)
+        issuer = None
+        if tls_mode == "chain":
+            issuer = root / "issuer.crt"
+            shutil.copyfile(certs / "issuer.crt", issuer)
+        server, ready = start_server(root, 0, 0, lose_first_submit_reply=False, simulate_cec=True,
+                                     tls_directory=certs)
     try:
-        provision_helper(ready, grant, root)
-        blocked = scene_and_catalogs(inputs, ready, root)
-        env = dict(os.environ, PALEO_VDB_SIM_HELPER_PORT=str(ready["helperPort"]), PALEO_VDB_SIM_API_PORT=str(ready["apiPort"]))
+        establish_session(ready, root / "platform", anchor, root / "helper-bootstrap.json")
+        blocked = scene_and_catalogs(inputs, ready, root, anchor)
+        env = dict(os.environ, PALEO_VDB_SIM_HELPER_PORT=str(ready["helperPort"]),
+                   PALEO_VDB_SIM_API_PORT=str(ready["apiPort"]), PALEO_VDB_SIM_CA=str(anchor.resolve()))
+        if issuer:
+            env["PALEO_VDB_SIM_ISSUER"] = str(issuer.resolve())
+        else:
+            env.pop("PALEO_VDB_SIM_ISSUER", None)
         def drive(action, *files):
             subprocess.run([str(driver), action, str(agent), str(root / "project"), *map(str, files)],
                            check=True, env=env, timeout=650)
         receipt = root / "workstation.json"
         drive("--exercise", root / "manifest.json", receipt)
         report = json.loads(receipt.read_text(encoding="utf-8"))
-        denied_upload = refused_uploads(ready, inputs, by_code(report["groups"]))
+        denied_upload = refused_uploads(ready, inputs, by_code(report["groups"]), anchor)
         subprocess.run([sys.executable, "-B", str(Path(__file__).with_name("group_receiver.py")),
-                        "--port", str(ready["apiPort"]), "--root", str(root)], check=True, timeout=75)
+                        "--port", str(ready["apiPort"]), "--base", ready["base"], "--trust-anchor", str(anchor),
+                        "--root", str(root)], check=True, timeout=100)
         received = json.loads((root / "receiver.json").read_text(encoding="utf-8"))
         evidence = {key: "Receiver verified SHA-256 " + item["sha256"] for key, item in received.items()}
         save(root / "ack.json", evidence)
@@ -363,10 +351,12 @@ if __name__ == "__main__":
     parser.add_argument("--driver", required=True, type=Path)
     parser.add_argument("--agent", required=True, type=Path)
     parser.add_argument("--output", type=Path, help="new directory in which to keep the acceptance evidence")
+    parser.add_argument("--tls-mode", choices=("self-signed", "chain"), default="self-signed",
+                        help="local development certificate (default) or site root and intermediate")
     args = parser.parse_args()
     if args.output:
         args.output.mkdir(parents=True, exist_ok=False)
-        run(args.driver.resolve(), args.agent.resolve(), args.output.resolve())
+        run(args.driver.resolve(), args.agent.resolve(), args.output.resolve(), args.tls_mode)
     else:
         with tempfile.TemporaryDirectory(prefix="vdb-all-groups-") as tmp:
-            run(args.driver.resolve(), args.agent.resolve(), Path(tmp))
+            run(args.driver.resolve(), args.agent.resolve(), Path(tmp), args.tls_mode)

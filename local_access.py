@@ -44,6 +44,12 @@ class LocalAccess:
         with self.lock:
             return self.connected
 
+    def revoke_workstation(self, platform):
+        self.connected = False
+        platform.granted.clear()
+        for role in ("workstation", "recipient"):
+            platform.tickets[role] = secrets.token_urlsafe(32)
+
     def dispatch(self, path, body, platform):
         """Mock control routes are isolated from the versioned VDB API namespace."""
         with self.lock:
@@ -72,8 +78,7 @@ class LocalAccess:
                         self.clear_challenge()
                     require(False, "test code rejected")
                 self.clear_challenge()
-                self.connected = False
-                platform.granted.clear()
+                self.revoke_workstation(platform)
                 self.session = secrets.token_urlsafe(24)
                 return {"session": self.session}
             require(path in ROUTES, "unknown test CEC control")
@@ -85,7 +90,7 @@ class LocalAccess:
                         "ticket": platform.tickets["workstation"]}
             self.connected = path == "/local-cec/connect"
             if not self.connected:
-                platform.granted.clear()
+                self.revoke_workstation(platform)
                 if path == "/local-cec/logout":
                     self.session = ""
                     self.clear_challenge()

@@ -54,10 +54,11 @@ def compare_values(expected, actual, location):
         check(expected == actual, f"{location}: expected {expected!r}, received {actual!r}")
 
 
-def receive(api_port, root):
+def receive(api_port, root, base=None, trust_anchor=None):
     groups = json.loads((root / "manifest.json").read_text(encoding="utf-8"))["groups"]
     expected = {"result-" + g["typeCode"]: g for g in groups if g["upload"]}
-    peer = LocalPeer(api_port)
+    endpoint = {"base": base or f"http://127.0.0.1:{api_port}/vdb/sim", "apiPort": api_port}
+    peer = LocalPeer.from_endpoint(endpoint, trust_anchor)
     peer.login()
     receipts = {}
     package_ids = set()
@@ -97,6 +98,8 @@ def receive(api_port, root):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", required=True, type=int)
+    parser.add_argument("--base", help="granted platform URL including its API prefix")
+    parser.add_argument("--trust-anchor", type=Path, help="expected local HTTPS authority")
     parser.add_argument("--root", required=True, type=Path)
     args = parser.parse_args()
-    receive(args.port, args.root)
+    receive(args.port, args.root, args.base, args.trust_anchor)
