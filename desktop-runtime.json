@@ -1,0 +1,27 @@
+{
+  "formatVersion": 1,
+  "simulatorVersion": "1.2.1",
+  "files": [
+    "a02_samples.py",
+    "acceptance.py",
+    "conversion.py",
+    "coordinate_models.py",
+    "desktop_lock.py",
+    "direct_delivery.py",
+    "fixtures.py",
+    "geology_fixtures.py",
+    "handshake_flow.py",
+    "local_access.py",
+    "local_field_samples.py",
+    "local_tls.py",
+    "open_window.py",
+    "protocol_evidence.py",
+    "protocol_io.py",
+    "reference_data.py",
+    "scene_mapping.py",
+    "server.py",
+    "site_fixtures.py",
+    "standard_json_fields.json",
+    "store.py"
+  ]
+}

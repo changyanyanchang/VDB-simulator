@@ -95,4 +95,12 @@ python -B open_window.py --build "<build>" --directory ../vdb-work/desktop --hel
 
 桌面入口 `open_window.py` 默认为完整握手，首次运行在新目录生成自签证书和 `handshake.json`，随后启动正式工作站。`--project` 可打开已有工区，重开已授权的模拟服务会复用当前会话。原有预授权 HTTP 演示可通过 `--quick-demo` 在其独立目录使用。
 
+从数据底座主程序接入时，安装包依据 `desktop-runtime.json` 携带所需平台模块。宿主可用以下入口启动本机模拟服务。状态目录选择用户可写的独立目录，端口设为 0 时首次自动分配。多窗口会复用同一服务和证书，重开前再次核查双方目录权限。
+
+```sh
+python -B open_window.py --session-only --directory "<用户状态目录>" --helper-port 0 --port 0
+```
+
+启动成功后，标准输出返回包含 `protocolVersion`（1）、`helperPort`、`apiPort`、`base`、`instanceId` 和 `trustAnchor` 的 JSON。账户、验证码与票据仅在模拟服务和本机代理之间使用。宿主自行打开用户选择的工区。设置 `PALEO_VDB_SIM_OPENSSL` 可为受限启动环境指定已安装的 OpenSSL 可执行文件绝对路径。
+
 本地验收证明底座与这些模拟模型和报文的兼容性。实际软件登记、现场项目与井筒授权、接收人以及生产系统签收，仍由目标环境确认。

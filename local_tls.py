@@ -18,6 +18,12 @@ def configure_https(api, cert, key):
 
 
 def find_openssl():
+    configured = os.environ.get("PALEO_VDB_SIM_OPENSSL")
+    if configured:
+        binary = Path(configured)
+        if not binary.is_absolute() or not binary.is_file():
+            raise ValueError("PALEO_VDB_SIM_OPENSSL must name an existing OpenSSL executable by its absolute path")
+        return str(binary)
     binary = shutil.which("openssl")
     if not binary and os.name == "nt":
         candidate = Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "Git/usr/bin/openssl.exe"

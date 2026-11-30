@@ -1,6 +1,7 @@
 """Run both local certificate profiles through a real helper and HTTPS business listener."""
 import http.client
 import json
+import os
 import socket
 import ssl
 import subprocess
@@ -9,12 +10,21 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from local_tls import generate
+from local_tls import find_openssl, generate
 from store import SOFTWARE, VERSION
 
 
 class LocalTlsTest(unittest.TestCase):
+    def test_explicit_openssl_in_a_restricted_host(self):
+        with patch.dict(os.environ, {"PALEO_VDB_SIM_OPENSSL": sys.executable, "PATH": ""}):
+            self.assertEqual(Path(find_openssl()), Path(sys.executable))
+        for value in ("relative-openssl", str(Path(sys.executable).with_name("missing-openssl"))):
+            with self.subTest(value=value), patch.dict(os.environ, {"PALEO_VDB_SIM_OPENSSL": value}):
+                with self.assertRaisesRegex(ValueError, "absolute path"):
+                    find_openssl()
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

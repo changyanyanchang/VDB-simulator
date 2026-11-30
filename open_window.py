@@ -1,4 +1,4 @@
-"""Open a persistent loopback-only exchange window for an existing test build."""
+"""Start the local VDB workstation session or open its standalone demonstration."""
 import argparse
 import http.client
 import json
@@ -9,6 +9,7 @@ import time
 from contextlib import closing
 from pathlib import Path
 
+from desktop_lock import desktop_lock
 from store import SOFTWARE, VERSION
 from local_tls import generate
 
@@ -70,29 +71,11 @@ def match_existing(ready, helper_port, api_port, full=True):
         return False
 
 
-def main():
-    p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--build",required=True,type=Path)
-    p.add_argument("--directory",required=True,type=Path,help="dedicated local demonstration directory")
-    p.add_argument("--project",type=Path,help="open an existing data-service project without adding sample data")
-    p.add_argument("--helper-port",type=int,default=19876,help="local helper port, or 0 to allocate")
-    p.add_argument("--port",type=int,default=19877,help="local VDB port, or 0 to allocate")
-    p.add_argument("--quick-demo", action="store_true",
-                   help="use the earlier preauthorized HTTP demo in a separate directory")
-    args=p.parse_args()
-    if not all(0 <= value <= 65535 for value in (args.port,args.helper_port)) or (args.port and args.port==args.helper_port):
-        p.error("choose distinct local ports between 1 and 65535, or 0")
-    root=args.directory.resolve()
-    project=(args.project or root/"project").resolve()
-    if args.project and not (project/"data.sqlite").is_file():
-        p.error("--project must point to an existing data-service workspace")
-    root.mkdir(parents=True,exist_ok=True)
-    ui=executable(args.build,"paleo_vdb_local_window")
+def start_session(root, helper_port, api_port, full):
     ready=root/"server.json"
-    helper_port,api_port=persistent_ports(ready,args.helper_port,args.port)
+    helper_port,api_port=persistent_ports(ready,helper_port,api_port)
     background={"creationflags":subprocess.CREATE_NO_WINDOW} if os.name=="nt" else {"start_new_session":True}
     env=os.environ.copy()
-    full=not args.quick_demo
     env.pop("PALEO_VDB_SIM_CA", None)
     env.pop("PALEO_VDB_SIM_ISSUER", None)
     certs=root/"tls"
@@ -103,26 +86,28 @@ def main():
     if ready.exists():
         previous=json.loads(ready.read_text(encoding="utf-8"))
         if (previous.get("accessMode")=="cec") != full:
-            p.error("this directory belongs to a different access mode; choose a separate demo directory")
+            raise RuntimeError("This directory belongs to a different access mode; choose a separate directory")
     launched=not match_existing(ready,helper_port,api_port,full)
     if launched:
-        new_ready=root/"server-start.json"
-        new_ready.unlink(missing_ok=True)
         with (root/"server.log").open("ab") as log:
             proc=subprocess.Popen([sys.executable,"-B",str(Path(__file__).with_name("server.py")),
-                                  "--state",str(root/"platform"),"--ready-file",str(new_ready),
+                                  "--state",str(root/"platform"),"--ready-file",str(ready),"--desktop-session",
                                   "--port",str(api_port),"--helper-port",str(helper_port),
                                   *(["--simulate-cec","--tls-cert",str(certs/"server.pem"),
                                      "--tls-key",str(certs/"server.key")] if full else [])],
-                                  env=env,stdout=log,stderr=log,**background)
+                                  env=env,stdin=subprocess.DEVNULL,stdout=log,stderr=log,**background)
+        # The server atomically publishes its own ready file, so a host killed
+        # between process launch and login can recover the same server.
         for _ in range(100):
-            if new_ready.exists():
-                new_ready.replace(ready)
+            if match_existing(ready,helper_port,api_port,full):
+                launched = json.loads(ready.read_text(encoding="utf-8"))["pid"] == proc.pid
+                if not launched:
+                    proc.wait(timeout=10)
                 break
             if proc.poll() is not None:
                 raise RuntimeError("Simulator did not start. Check server.log and the two loopback ports.")
             time.sleep(.1)
-        if not match_existing(ready,helper_port,api_port,full):
+        else:
             proc.terminate();proc.wait()
             raise RuntimeError("The synthetic helper did not confirm this simulator")
     endpoints=json.loads(ready.read_text(encoding="utf-8"))
@@ -134,6 +119,20 @@ def main():
             if launched or status != 200 or reply.get("code") != 0:
                 establish_session(endpoints, root/"platform", certs/"trust.crt", root/"handshake.json",
                                   require_cold=launched)
+            else:
+                # Verify a reused session against this directory's CA and both grants.
+                # Running another full sign-in here would revoke existing workstations.
+                from acceptance import LocalPeer, check
+                data = reply["data"]
+                check(data.get("domain") == endpoints["base"] and data.get("software") == SOFTWARE
+                      and data.get("softwareVersion") == VERSION and data.get("ticket"),
+                      "Existing helper returned an unexpected workstation identity")
+                peer = LocalPeer.from_endpoint(endpoints, certs/"trust.crt")
+                peer.ticket = data["ticket"]
+                for upload in ("true", "false"):
+                    catalog = peer.call("GET", "/resource/modelResources?upload="+upload)
+                    check(isinstance(catalog, list) and any(row.get("typeCode")=="VDB_3" for row in catalog),
+                          "Existing workstation lacks the registered strata grant")
         except Exception:
             if launched:
                 proc.terminate()
@@ -141,6 +140,42 @@ def main():
             raise
     env.update({"PALEO_VDB_SIM_API_PORT":str(endpoints["apiPort"]),
                 "PALEO_VDB_SIM_HELPER_PORT":str(endpoints["helperPort"])})
+    return endpoints,env
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--session-only",action="store_true",help="initialize CEC and HTTPS for a host and print its local endpoints")
+    p.add_argument("--build",type=Path,help="native build directory for the standalone demonstration window")
+    p.add_argument("--directory",required=True,type=Path,help="writable local simulator state directory")
+    p.add_argument("--project",type=Path,help="open an existing data-service project without adding sample data")
+    p.add_argument("--helper-port",type=int,default=19876,help="local helper port, or 0 to allocate")
+    p.add_argument("--port",type=int,default=19877,help="local VDB port, or 0 to allocate")
+    p.add_argument("--quick-demo", action="store_true",
+                   help="use the earlier preauthorized HTTP demo in a separate directory")
+    args=p.parse_args()
+    if args.session_only and (args.project or args.build or args.quick_demo):
+        p.error("--session-only operates in its own state directory and requires the full HTTPS session")
+    if not args.session_only and not args.build:
+        p.error("--build is required to open the standalone window")
+    if not all(0 <= value <= 65535 for value in (args.port,args.helper_port)) or (args.port and args.port==args.helper_port):
+        p.error("choose distinct local ports between 1 and 65535, or 0")
+    root=args.directory.resolve()
+    project=(args.project or root/"project").resolve()
+    if args.project and not (project/"data.sqlite").is_file():
+        p.error("--project must point to an existing data-service workspace")
+    if any((folder/"data.sqlite").is_file() for folder in (root,*root.parents)):
+        p.error("choose a dedicated simulator state directory outside of your project")
+    if not args.session_only:
+        ui=executable(args.build,"paleo_vdb_local_window")
+    root.mkdir(parents=True, mode=0o700, exist_ok=True)
+    with desktop_lock(root/"startup.lock",timeout=60):
+        endpoints,env=start_session(root,args.helper_port,args.port,not args.quick_demo)
+    if args.session_only:
+        reply = {key:endpoints[key] for key in ("helperPort","apiPort","base","instanceId")}
+        reply.update(protocolVersion=1,trustAnchor=env["PALEO_VDB_SIM_CA"])
+        print(json.dumps(reply,ensure_ascii=True))
+        return
     if not args.project:
         agent=executable(args.build,"paleo_vdb_local_agent")
         driver=executable(args.build,"vdb_simulator_e2e")
@@ -150,7 +185,7 @@ def main():
     time.sleep(1)
     if window.poll() is not None:
         raise RuntimeError("The local window closed during startup. See window.log.")
-    print(json.dumps({"windowPid":window.pid,"project":str(project),"service":json.loads(ready.read_text())},
+    print(json.dumps({"windowPid":window.pid,"project":str(project),"service":endpoints},
                      ensure_ascii=False))
 
 

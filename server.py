@@ -13,9 +13,11 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from decimal import Decimal
+from contextlib import nullcontext
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 import direct_delivery
 from conversion import ERROR_TYPES
+from desktop_lock import desktop_lock
 from reference_data import crs_lookup, dataset_mappings, dropdown, item_mappings
 from local_access import LocalAccess, ROUTES as CEC_ROUTES
 
@@ -413,6 +415,7 @@ def main():
     parser.add_argument("--helper-port",type=int,default=19876)
     parser.add_argument("--port",type=int,default=19877)
     parser.add_argument("--ready-file",type=Path)
+    parser.add_argument("--desktop-session",action="store_true",help=argparse.SUPPRESS)
     parser.add_argument("--wait-for-scene",action="store_true",help="Start new fixtures unpublished until a simulated scene push")
     parser.add_argument("--lose-first-submit-reply",action="store_true")
     parser.add_argument("--wait-for-grant",action="store_true",help="Require a matching synthetic /save before the first helper session")
@@ -464,7 +467,8 @@ def main():
     if args.fail_scene_resource and not args.wait_for_scene:
         parser.error("--fail-scene-resource requires --wait-for-scene")
     # Reserve both loopback listeners before changing any persistent simulator state.
-    with LocalServer(args.helper_port) as helper, LocalServer(args.port) as api:
+    owner = desktop_lock(args.state.parent/"service-owner.lock", timeout=0) if args.desktop_session else nullcontext()
+    with owner, LocalServer(args.helper_port) as helper, LocalServer(args.port) as api:
         if args.tls_cert:
             from local_tls import configure_https
             configure_https(api,args.tls_cert,args.tls_key)
