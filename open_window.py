@@ -12,6 +12,22 @@ from pathlib import Path
 from store import SOFTWARE, VERSION
 
 
+def persistent_ports(ready, helper_port, api_port):
+    # The saved work area's registration includes its service URL. Reuse an
+    # auto-assigned pair on restart even when the old process has exited.
+    if ready.is_file() and (not helper_port or not api_port):
+        info=json.loads(ready.read_text(encoding="utf-8"))
+        old_helper,old_api=info["helperPort"],info["apiPort"]
+        if (type(old_helper) is not int or type(old_api) is not int or
+                not 0<old_helper<65536 or not 0<old_api<65536 or old_helper==old_api):
+            raise ValueError("The saved simulator port pair is invalid")
+        helper_port=helper_port or old_helper
+        api_port=api_port or old_api
+    if helper_port and helper_port==api_port:
+        raise ValueError("The helper and business service need distinct local ports")
+    return helper_port,api_port
+
+
 def executable(build, name):
     name += ".exe" if os.name=="nt" else ""
     for folder in (build, build/"vdb", build/"Release", build/"vdb"/"Release"):
@@ -62,15 +78,16 @@ def main():
     root.mkdir(parents=True,exist_ok=True)
     ui=executable(args.build,"paleo_vdb_local_window")
     ready=root/"server.json"
+    helper_port,api_port=persistent_ports(ready,args.helper_port,args.port)
     background={"creationflags":subprocess.CREATE_NO_WINDOW} if os.name=="nt" else {"start_new_session":True}
     env=os.environ.copy()
-    if not match_existing(ready,args.helper_port,args.port):
+    if not match_existing(ready,helper_port,api_port):
         new_ready=root/"server-start.json"
         new_ready.unlink(missing_ok=True)
         with (root/"server.log").open("ab") as log:
             proc=subprocess.Popen([sys.executable,"-B",str(Path(__file__).with_name("server.py")),
                                   "--state",str(root/"platform"),"--ready-file",str(new_ready),
-                                  "--port",str(args.port),"--helper-port",str(args.helper_port)],
+                                  "--port",str(api_port),"--helper-port",str(helper_port)],
                                   env=env,stdout=log,stderr=log,**background)
         for _ in range(100):
             if new_ready.exists():
@@ -79,7 +96,7 @@ def main():
             if proc.poll() is not None:
                 raise RuntimeError("Simulator did not start. Check server.log and the two loopback ports.")
             time.sleep(.1)
-        if not match_existing(ready,args.helper_port,args.port):
+        if not match_existing(ready,helper_port,api_port):
             proc.terminate();proc.wait()
             raise RuntimeError("The synthetic helper did not confirm this simulator")
     endpoints=json.loads(ready.read_text(encoding="utf-8"))
