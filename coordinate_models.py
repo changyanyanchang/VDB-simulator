@@ -9,7 +9,9 @@ from conversion import ConversionFailure, _json_records, json_value
 # The two A02 displacement columns alone cannot establish that convention.
 SYNTHETIC_SURVEY_ORIGINS = [{
     "wellName": "SYN-01", "wellboreName": "SIDE-1", "crs": "EPSG:32650", "unit": "m",
-    "offsetReference": "wellhead", "x": 501450.25, "y": 3320410.75,
+    "offsetReference": "wellhead",
+    "offsetReferenceEvidence": "synthetic model: VDB_4 wellhead E/N offsets in metres",
+    "x": 501450.25, "y": 3320410.75,
 }]
 
 
@@ -17,13 +19,21 @@ def index_survey_origins(registrations):
     if not isinstance(registrations, list):
         raise ValueError("Survey origins must be a list")
     result = {}
+    required = {"wellName", "wellboreName", "crs", "unit", "offsetReference", "x", "y"}
     for origin in registrations:
         if (not isinstance(origin, dict) or
-                set(origin) != {"wellName", "wellboreName", "crs", "unit", "offsetReference", "x", "y"} or
+                not required <= origin.keys() or origin.keys() - (required | {"offsetReferenceEvidence"}) or
                 not all(isinstance(origin[k], str) and origin[k].strip() for k in ("wellName", "wellboreName")) or
                 origin["unit"] != "m" or origin["offsetReference"] != "wellhead" or
                 not all(type(origin[k]) in (int, float, Decimal) and math.isfinite(origin[k]) for k in ("x", "y"))):
             raise ValueError("Invalid projected metre survey-origin registration")
+        evidence = origin.get("offsetReferenceEvidence", "")
+        if not isinstance(evidence, str):
+            raise ValueError("Invalid survey-origin confirmation evidence")
+        if not evidence.strip():
+            # An older registration can still be opened for reading; it cannot
+            # justify filling coordinates without a confirmed displacement basis.
+            continue
         code = crs_code(origin["crs"])
         if code not in ("32650", "3857"):
             raise ValueError("A survey origin requires a registered projected metre CRS")

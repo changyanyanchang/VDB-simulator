@@ -5,6 +5,7 @@ import struct
 
 from geology_fixtures import NO_SCENE, NO_UPLOAD, geology_records
 from local_field_samples import local_field_samples
+from coordinate_models import SYNTHETIC_SURVEY_ORIGINS
 
 VERSION = "4"
 
@@ -149,6 +150,12 @@ def fixture_manifest():
         item["layout"] = "RecordArray" if resource["dataType"] == "json" else ""
         item["datePattern"] = "yyyy-MM-dd" if resource["typeCode"] in ("VDB_1", "VDB_8", "VDB_2034") else ""
         item["rows"] = json.loads(resource["content"]) if item["layout"] else []
+        if resource["typeCode"] == "VDB_4":
+            # This manifest is local workstation configuration. These keys do not
+            # belong in a transmitted file, the VDB resource, or modelResources.
+            origin = SYNTHETIC_SURVEY_ORIGINS[0]
+            item.update(offsetReference=origin["offsetReference"],
+                        offsetReferenceEvidence=origin["offsetReferenceEvidence"])
         groups.append(item)
     return {"version": VERSION, "packageId": "sim-package-1", "projectId": "sim-project",
             "workspaceCrs": "EPSG:32650", "workspaceCoordinateUnit": "m", "groups": groups,

@@ -10,7 +10,7 @@ from unittest.mock import patch
 from acceptance import LocalPeer
 from conversion import ConversionFailure, validate_json_file
 from coordinate_models import SYNTHETIC_SURVEY_ORIGINS, index_survey_origins
-from fixtures import group_resources
+from fixtures import fixture_manifest, group_resources
 from scene_mapping import make_source_slice
 from store import PROJECT, RECIPIENT, SCENARIO, SCENE_BATCH, Platform
 from test_extended_protocol import converted, logged, running, upload
@@ -165,6 +165,15 @@ class DocumentedConversions(unittest.TestCase):
         partial = {k: v for k, v in source.items() if k not in ("Coord_X", "Coord_Y")}
         self.assertEqual(self.normalize("VDB_4", partial, origins), source)
         self.assertEqual(self.normalize("VDB_4", partial), partial)
+        without_evidence = dict(SYNTHETIC_SURVEY_ORIGINS[0])
+        del without_evidence["offsetReferenceEvidence"]
+        self.assertEqual(index_survey_origins([without_evidence]), {})
+        registrations = fixture_manifest()["groups"]
+        fields = {"offsetReference", "offsetReferenceEvidence"}
+        self.assertEqual([g["typeCode"] for g in registrations if fields & g.keys()], ["VDB_4"])
+        survey = next(g for g in registrations if g["typeCode"] == "VDB_4")
+        self.assertEqual({k:survey[k] for k in fields}, {k:SYNTHETIC_SURVEY_ORIGINS[0][k] for k in fields})
+        self.assertTrue(all(fields.isdisjoint(row) for row in survey["rows"]))
         other = {**partial, "Wellbore_Name": "ANOTHER"}
         self.assertEqual(self.normalize("VDB_4", other, origins), other)
         with self.assertRaises(ConversionFailure) as exc:
@@ -179,6 +188,8 @@ class DocumentedConversions(unittest.TestCase):
     def test_survey_and_thickness_conversions_reach_the_receiver(self):
         with running() as ports:
             sender = logged(ports)
+            model = next(m for m in sender.call("GET", "/resource/modelResources?upload=true") if m["typeCode"] == "VDB_4")
+            self.assertFalse({"offsetReference", "offsetReferenceEvidence"} & model.keys())
             receiver = LocalPeer(ports[1])
             receiver.login()
             packet, expected = [], {}

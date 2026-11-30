@@ -63,5 +63,5 @@
 井斜默认登记仅适用于合成的 SYN-01 / SIDE-1 和其 EPSG:32650 米制井口。其他已确认的井口用 `--survey-origins <本机JSON文件>` 在新状态目录登记。该文件是本地模拟配置，登记保存在状态目录；显式传入空数组可测试缺少基准的情况。
 
 ```json
-[{"wellName":"SYN-01","wellboreName":"SIDE-1","crs":"EPSG:32650","unit":"m","offsetReference":"wellhead","x":501450.25,"y":3320410.75}]
+[{"wellName":"SYN-01","wellboreName":"SIDE-1","crs":"EPSG:32650","unit":"m","offsetReference":"wellhead","offsetReferenceEvidence":"synthetic model: VDB_4 wellhead E/N offsets in metres","x":501450.25,"y":3320410.75}]
 ```
